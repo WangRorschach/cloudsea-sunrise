@@ -158,7 +158,8 @@ export async function fetchForecast(lat, lon, zObs, modelIds) {
     const levels = {};
     for (const p of LEVELS) levels[p] = Object.fromEntries(Object.entries(LV).map(([k, v]) => [k, pick(`${v}_${p}hPa`, m)]));
     const valid = (levels[850].T ?? []).filter((x) => x != null).length;
-    return { id: m, surf, levels, available: valid > 24 };
+    const stepped = smoothStepped(levels, surf);
+    return { id: m, surf, levels, available: valid > 24, stepped, nLevels: LEVELS.filter((p) => levels[p].T?.some((x) => x != null)).length };
   });
   return {
     offset: d.utc_offset_seconds,
@@ -168,6 +169,46 @@ export async function fetchForecast(lat, lon, zObs, modelIds) {
     times: H.time.map((s) => parseLocal(s) - d.utc_offset_seconds * 1000),
     models,
   };
+}
+
+// 部分模式（如 JMA）的气压层要素只有 3–6 小时一个输出时次，Open-Meteo 以“阶梯保持”填满逐小时序列，
+// 会让云顶高度和概率在整点突跳。检测到这种情况时，以各要素真实变化的时刻为锚点做线性时间插值。
+const NO_INTERP = new Set(['precip']);
+export function smoothStepped(levels, surf) {
+  const ref = levels[850]?.z ?? [];
+  let valid = 0;
+  let changes = 0;
+  for (let i = 1; i < ref.length; i++) {
+    if (ref[i] == null || ref[i - 1] == null) continue;
+    valid++;
+    if (ref[i] !== ref[i - 1]) changes++;
+  }
+  if (valid < 24 || changes / valid > 0.6) return false;
+  const series = [];
+  for (const L of Object.values(levels)) for (const a of Object.values(L)) if (a) series.push(a);
+  const anchors = new Set();
+  for (const a of series) {
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] != null && (i === 0 || a[i - 1] == null || a[i] !== a[i - 1])) anchors.add(i);
+    }
+  }
+  const lerp = (a) => {
+    if (!a) return a;
+    const own = new Set(anchors);
+    for (let i = 1; i < a.length; i++) if (a[i] != null && a[i] !== a[i - 1]) own.add(i);
+    const A = [...own].sort((x, y) => x - y);
+    const out = a.slice();
+    for (let k = 0; k < A.length - 1; k++) {
+      const i0 = A[k];
+      const i1 = A[k + 1];
+      if (i1 - i0 < 2 || a[i0] == null || a[i1] == null) continue;
+      for (let i = i0 + 1; i < i1; i++) out[i] = a[i0] + ((a[i1] - a[i0]) * (i - i0)) / (i1 - i0);
+    }
+    return out;
+  };
+  for (const L of Object.values(levels)) for (const k of Object.keys(L)) L[k] = lerp(L[k]);
+  for (const k of Object.keys(surf)) if (!NO_INTERP.has(k)) surf[k] = lerp(surf[k]);
+  return true;
 }
 
 // 沿每天日出方位的远方云量（多模式）

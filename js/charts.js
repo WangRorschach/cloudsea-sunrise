@@ -11,7 +11,8 @@ Chart.defaults.font.family = '"PingFang SC","Microsoft YaHei",system-ui,sans-ser
 
 const charts = {};
 const MODEL_COLORS = {
-  ecmwf_ifs025: '#6ec6ff', gfs_seamless: '#ff8a65', icon_seamless: '#9ccc65', cma_grapes_global: '#f06292', jma_seamless: '#ffd54f',
+  ecmwf_ifs025: '#6ec6ff', gfs_seamless: '#ff8a65', icon_seamless: '#9ccc65', ukmo_seamless: '#4dd0c8',
+  meteofrance_seamless: '#b39ddb', cma_grapes_global: '#f06292', jma_seamless: '#ffd54f',
 };
 export const modelColor = (id) => MODEL_COLORS[id] ?? '#ccc';
 
@@ -26,7 +27,32 @@ const fmtTime = (t, off) => {
   return `${d.getUTCMonth() + 1}/${d.getUTCDate()} ${String(d.getUTCHours()).padStart(2, '0')}时`;
 };
 
+// 同一份预报只改选中时刻时，不重建图表，只重绘游标（播放时更流畅）
+function reuse(id, res, site, sel) {
+  const c = charts[id];
+  if (!c || c.$res !== res || c.$site !== site) return false;
+  c.$sel = sel;
+  c.draw();
+  return true;
+}
+function cursorPlugin(id) {
+  return {
+    id,
+    afterDraw(c) {
+      if (c.$sel == null) return;
+      const x = c.scales.x.getPixelForValue(c.$sel);
+      const { top, bottom } = c.chartArea;
+      c.ctx.save();
+      c.ctx.strokeStyle = '#ffd84d'; c.ctx.lineWidth = 1.5; c.ctx.setLineDash([4, 3]);
+      c.ctx.beginPath(); c.ctx.moveTo(x, top); c.ctx.lineTo(x, bottom); c.ctx.stroke();
+      c.ctx.restore();
+    },
+  };
+}
+
 export function drawTimeline(res, offset, { selected, onSelect, nowMs }) {
+  const sel0 = selected != null ? res.hours[selected]?.t : null;
+  if (reuse('chart-timeline', res, null, sel0)) return;
   const H = res.hours.filter((h) => h.t >= nowMs - 30 * 3600e3);
   const pts = (fn) => H.map((h) => ({ x: h.t, y: fn(h) }));
   const ds = [
@@ -34,14 +60,13 @@ export function drawTimeline(res, offset, { selected, onSelect, nowMs }) {
     { label: '模式范围(下)', data: pts((h) => h.P.min), borderWidth: 0, pointRadius: 0, fill: false },
     { label: '云海概率（集合平均）', data: pts((h) => h.P.mean), borderColor: '#e8f1ff', borderWidth: 2.2, pointRadius: 0, tension: 0.25 },
     ...res.models.map((m) => ({
-      label: mName(m), data: pts((h) => h.models[m]?.P ?? null), borderColor: modelColor(m), borderWidth: 1, pointRadius: 0, borderDash: [3, 3], hidden: false, tension: 0.2,
+      label: mName(m), data: pts((h) => h.models[m]?.P ?? null), borderColor: `${modelColor(m)}aa`, borderWidth: 1, pointRadius: 0, borderDash: [3, 3], hidden: false, tension: 0.2,
     })),
     {
       label: '日出', type: 'bar', data: res.days.map((d) => ({ x: d.rise.time, y: 100 })), backgroundColor: 'rgba(255,170,60,0.55)', barThickness: 3, yAxisID: 'y',
     },
   ];
-  const sel = selected != null ? res.hours[selected]?.t : null;
-  make('chart-timeline', {
+  const tl = make('chart-timeline', {
     type: 'line',
     data: { datasets: ds },
     options: {
@@ -62,19 +87,10 @@ export function drawTimeline(res, offset, { selected, onSelect, nowMs }) {
         onSelect?.(best);
       },
     },
-    plugins: [{
-      id: 'cursor',
-      afterDraw(c) {
-        if (sel == null) return;
-        const x = c.scales.x.getPixelForValue(sel);
-        const { top, bottom } = c.chartArea;
-        c.ctx.save();
-        c.ctx.strokeStyle = '#ffd84d'; c.ctx.lineWidth = 1.5; c.ctx.setLineDash([4, 3]);
-        c.ctx.beginPath(); c.ctx.moveTo(x, top); c.ctx.lineTo(x, bottom); c.ctx.stroke();
-        c.ctx.restore();
-      },
-    }],
+    plugins: [cursorPlugin('cursor')],
   });
+  tl.$res = res; tl.$site = null; tl.$sel = sel0;
+  tl.draw();
 }
 
 export function drawProfile(hour, site, modelId) {
@@ -118,11 +134,16 @@ export function drawHorizon(day, site, terrain, modelId) {
   for (let x = 0; x <= 300000; x += 5000) xs.push(x);
   const lowTop = m.sun.lowTop;
   const cloudPts = (key, y, color) => ({
-    label: key === 'cl' ? `低云(≤${Math.round(lowTop)} m)` : key === 'cm' ? '中云(3–8 km)' : '高云(>8 km)',
+    label: key === 'cl' ? `低云(≤${Math.round(lowTop)} m)` : key === 'cm' ? '中云(3–8 km，示意)' : '高云(>8 km，示意)',
     type: 'bubble',
     data: per.map((p) => ({ x: p.x / 1000, y, r: 3 + ((p[key] ?? 0) / 100) * 16, v: p[key] })),
     backgroundColor: color, borderColor: 'rgba(255,255,255,0.5)', borderWidth: 1,
   });
+  // 纵轴只到地形与光线所需高度，中/高云以示意高度画在上方，避免 11 km 纵轴把山压扁
+  const zTer = Math.max(0, ...terrain.map((p) => p.z ?? 0));
+  const ymax = Math.ceil(Math.max(3500, site.zObs + 1400, zTer + 900, (lowTop ?? 0) + 900) / 500) * 500;
+  const yMid = ymax * 0.8;
+  const yHigh = ymax * 0.94;
   make('chart-horizon', {
     type: 'line',
     data: {
@@ -130,15 +151,15 @@ export function drawHorizon(day, site, terrain, modelId) {
         { label: '地形剖面', data: terrain.map((p) => ({ x: p.x / 1000, y: p.z })), borderColor: '#a07850', backgroundColor: 'rgba(120,90,60,0.55)', fill: 'origin', pointRadius: 0, borderWidth: 1 },
         { label: '日出光线高度', data: xs.map((x) => ({ x: x / 1000, y: rayHeight(x, site.zObs + 2, alpha) })), borderColor: '#ffb347', borderWidth: 2, pointRadius: 0, borderDash: [6, 3] },
         cloudPts('cl', lowTop / 2, 'rgba(235,240,250,0.75)'),
-        cloudPts('cm', 5500, 'rgba(170,185,210,0.7)'),
-        cloudPts('ch', 9500, 'rgba(140,170,230,0.55)'),
+        cloudPts('cm', yMid, 'rgba(170,185,210,0.7)'),
+        cloudPts('ch', yHigh, 'rgba(140,170,230,0.55)'),
       ],
     },
     options: {
       animation: false, maintainAspectRatio: false, parsing: false,
       scales: {
         x: { type: 'linear', min: 0, max: 300, title: { display: true, text: `沿日出方位 ${day.rise.azimuth.toFixed(1)}° 的距离 km` } },
-        y: { min: 0, max: 11000, title: { display: true, text: '海拔 m' } },
+        y: { min: 0, max: ymax, title: { display: true, text: '海拔 m' } },
       },
       plugins: {
         legend: { labels: { boxWidth: 10 } },
@@ -150,9 +171,25 @@ export function drawHorizon(day, site, terrain, modelId) {
 
 // 云层高度走势：云底–云顶（集合平均）、云顶模式范围、观测点与谷底海拔、云海概率
 export function drawCloudLayer(res, site, offset, { selected, onSelect, nowMs, agg }) {
+  const sel0 = selected != null ? res.hours[selected]?.t : null;
+  if (reuse('chart-cloudlayer', res, site, sel0)) return;
   const H = res.hours.map((h, i) => ({ h, i })).filter(({ h }) => h.t >= nowMs - 30 * 3600e3);
-  const on = ({ h }) => (h.P.mean ?? 0) >= 8 && h.ztop.mean != null;
-  const pts = (fn) => H.map((o) => ({ x: o.h.t, y: on(o) ? fn(o) : null }));
+  // 只在云海概率 ≥10% 且前后至少连续 2 小时时绘制，避免孤立的单小时尖刺
+  const raw = H.map(({ h }) => (h.P.mean ?? 0) >= 10 && h.ztop.mean != null);
+  const onK = raw.map((v, k) => v && (raw[k - 1] || raw[k + 1]));
+  // 云高做 3 小时滑动平均（仅在有云时段内），让走势更平顺
+  const smooth = (fn) => H.map((o, k) => {
+    if (!onK[k]) return null;
+    let s = 0; let n = 0;
+    for (let j = k - 1; j <= k + 1; j++) {
+      if (j < 0 || j >= H.length || !onK[j]) continue;
+      const v = fn(H[j]);
+      if (v != null) { s += v * (j === k ? 2 : 1); n += j === k ? 2 : 1; }
+    }
+    return n ? s / n : null;
+  });
+  const pts = (fn) => { const ys = smooth(fn); return H.map((o, k) => ({ x: o.h.t, y: ys[k] })); };
+  const on = (o) => onK[H.indexOf(o)];
   const flat = (y) => [{ x: H[0]?.h.t, y }, { x: H[H.length - 1]?.h.t, y }];
   const ds = [
     { label: '云顶范围(上)', data: pts(({ h }) => h.ztop.max), borderWidth: 0, pointRadius: 0, backgroundColor: 'rgba(238,243,251,0.16)', fill: '+1', spanGaps: false },
@@ -161,13 +198,11 @@ export function drawCloudLayer(res, site, offset, { selected, onSelect, nowMs, a
     { label: '云底', data: pts(({ i }) => agg(i).zbase.mean), borderColor: 'rgba(200,210,230,0.6)', borderWidth: 1, borderDash: [3, 3], pointRadius: 0, spanGaps: false, tension: 0.25 },
     { label: `观测点 ${Math.round(site.zObs)} m`, data: flat(site.zObs), borderColor: '#ffd84d', borderWidth: 1.6, pointRadius: 0 },
     { label: `谷底 ${Math.round(site.zValley)} m`, data: flat(site.zValley), borderColor: '#9a7b5b', borderDash: [5, 4], borderWidth: 1.2, pointRadius: 0 },
-    { label: '云海概率', type: 'bar', yAxisID: 'yP', data: H.map(({ h }) => ({ x: h.t, y: h.P.mean ?? 0 })), backgroundColor: 'rgba(127,178,229,0.28)', barPercentage: 1, categoryPercentage: 1, barThickness: 'flex' },
+    { label: '云海概率', type: 'bar', yAxisID: 'yP', data: H.map(({ h }) => ({ x: h.t, y: h.P.mean ?? 0 })), backgroundColor: 'rgba(127,178,229,0.2)', barPercentage: 1, categoryPercentage: 1, barThickness: 'flex' },
   ];
-  const sel = selected != null ? res.hours[selected]?.t : null;
   const tops = H.filter(on).map(({ h }) => h.ztop.max);
   const ymax = Math.max(site.zObs + 400, ...tops.map((z) => z + 200));
-  const make2 = (id, cfg) => { charts[id]?.destroy(); charts[id] = new Chart(document.getElementById(id), cfg); };
-  make2('chart-cloudlayer', {
+  const cl = make('chart-cloudlayer', {
     type: 'line',
     data: { datasets: ds },
     options: {
@@ -189,17 +224,8 @@ export function drawCloudLayer(res, site, offset, { selected, onSelect, nowMs, a
         onSelect?.(best);
       },
     },
-    plugins: [{
-      id: 'cursor2',
-      afterDraw(c) {
-        if (sel == null) return;
-        const x = c.scales.x.getPixelForValue(sel);
-        const { top, bottom } = c.chartArea;
-        c.ctx.save();
-        c.ctx.strokeStyle = '#ffd84d'; c.ctx.lineWidth = 1.5; c.ctx.setLineDash([4, 3]);
-        c.ctx.beginPath(); c.ctx.moveTo(x, top); c.ctx.lineTo(x, bottom); c.ctx.stroke();
-        c.ctx.restore();
-      },
-    }],
+    plugins: [cursorPlugin('cursor2')],
   });
+  cl.$res = res; cl.$site = site; cl.$sel = sel0;
+  cl.draw();
 }

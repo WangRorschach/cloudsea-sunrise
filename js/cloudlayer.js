@@ -69,13 +69,53 @@ export class CloudSeaLayer {
     this.id = 'cloudsea-3d';
     this.type = 'custom';
     this.renderingMode = '3d';
-    this.p = null;
+    this.p = null;      // 当前绘制状态（插值中）
+    this.target = null; // 目标状态
     this.t0 = performance.now();
+    this.last = this.t0;
+    this.reduce = typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches;
   }
 
+  // 切换时刻/日期时云面高度、透明度、云量与色调平滑过渡（约 0.4 s），而不是逐帧跳变
   set(p) {
-    this.p = p;
+    const t = p && p.visible !== false ? p : null;
+    this.target = t;
+    if (t) {
+      const tint = TINTS[t.tint] ?? TINTS.day;
+      const moved = this.p && (Math.abs(this.p.lat - t.lat) > 1e-4 || Math.abs(this.p.lon - t.lon) > 1e-4);
+      if (!this.p || moved || this.reduce) {
+        this.p = { ...t, alpha: this.reduce ? t.alpha : 0, lit: tint.lit.slice(), shade: tint.shade.slice(), visible: true };
+      } else {
+        Object.assign(this.p, { lat: t.lat, lon: t.lon, radius: t.radius, sunAz: t.sunAz, animate: t.animate });
+      }
+    }
     this.map?.triggerRepaint();
+  }
+
+  step() {
+    const now = performance.now();
+    const dt = Math.min(0.1, (now - this.last) / 1000);
+    this.last = now;
+    const c = this.p;
+    if (!c) return false;
+    const t = this.target;
+    const k = this.reduce ? 1 : 1 - Math.exp(-dt / 0.13);
+    const ease = (a, b) => a + (b - a) * k;
+    let busy = false;
+    if (t) {
+      const tint = TINTS[t.tint] ?? TINTS.day;
+      c.top = ease(c.top, t.top);
+      c.alpha = ease(c.alpha, t.alpha);
+      c.cover = ease(c.cover, t.cover);
+      c.lit = c.lit.map((v, j) => ease(v, tint.lit[j]));
+      c.shade = c.shade.map((v, j) => ease(v, tint.shade[j]));
+      busy = Math.abs(c.top - t.top) > 0.5 || Math.abs(c.alpha - t.alpha) > 0.005 || Math.abs(c.cover - t.cover) > 0.005;
+    } else {
+      c.alpha = ease(c.alpha, 0);
+      if (c.alpha < 0.01) { this.p = null; return false; }
+      busy = true;
+    }
+    return busy;
   }
 
   onAdd(map, gl) {
@@ -101,13 +141,14 @@ export class CloudSeaLayer {
   }
 
   render(gl, args) {
+    const busy = this.step();
     const p = this.p;
-    if (!p || !p.visible) return;
+    if (!p) return;
     const m = this.map;
+    if (busy) m.triggerRepaint();
     const ex = m.getTerrain()?.exaggeration ?? 1;
     const c = maplibregl.MercatorCoordinate.fromLngLat([p.lon, p.lat], 0);
     const mpu = c.meterInMercatorCoordinateUnits();
-    const tint = TINTS[p.tint] ?? TINTS.day;
     const time = (performance.now() - this.t0) / 1000;
     gl.useProgram(this.pr);
     gl.uniformMatrix4fv(this.loc.u_matrix, false, args.defaultProjectionData?.mainMatrix ?? args.modelViewProjectionMatrix ?? args);
@@ -116,8 +157,8 @@ export class CloudSeaLayer {
     gl.uniform1f(this.loc.u_time, time);
     gl.uniform1f(this.loc.u_km, p.radius / 1000);
     gl.uniform1f(this.loc.u_cover, p.cover);
-    gl.uniform3fv(this.loc.u_lit, tint.lit);
-    gl.uniform3fv(this.loc.u_shade, tint.shade);
+    gl.uniform3fv(this.loc.u_lit, p.lit);
+    gl.uniform3fv(this.loc.u_shade, p.shade);
     const az = ((p.sunAz ?? 110) * Math.PI) / 180;
     gl.uniform2f(this.loc.u_sun, Math.sin(az), Math.cos(az));
     gl.bindBuffer(gl.ARRAY_BUFFER, this.buf);
@@ -139,7 +180,7 @@ export class CloudSeaLayer {
     });
     gl.depthMask(true);
     // 缓慢飘动：约 15 fps 重绘，避免持续满帧占用 GPU
-    if (p.animate !== false && !this.pending) {
+    if (!busy && p.animate !== false && !this.pending && !this.reduce) {
       this.pending = setTimeout(() => { this.pending = null; m.triggerRepaint(); }, 66);
     }
   }

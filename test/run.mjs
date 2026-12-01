@@ -1,8 +1,8 @@
 // 用法：node test/run.mjs
 import assert from 'node:assert/strict';
 import { solarPosition, findRise, horizonDip, rayHeight, destination } from '../js/sun.js';
-import { analyzeCloudSea, analyzeSunrise, dewpoint, potentialTemp, MODELS, runForecast } from '../js/model.js';
-import { fetchSiteTerrain, fetchForecast, fetchHorizon, fetchAirQuality, fetchTerrainProfile } from '../js/data.js';
+import { analyzeCloudSea, analyzeSunrise, dewpoint, potentialTemp, MODELS, runForecast, wstats } from '../js/model.js';
+import { smoothStepped, fetchSiteTerrain, fetchForecast, fetchHorizon, fetchAirQuality, fetchTerrainProfile } from '../js/data.js';
 
 // 1. 天文：2026-06-21 北京（39.9042,116.4074）海平面日出约 04:45 CST、方位约 59°
 {
@@ -51,6 +51,22 @@ assert.ok(Math.abs(potentialTemp(0, 850) - 286.2) < 0.3);
   const s2 = analyzeSunrise({ zObs: 1800, alphaDeg: -1.3, sea: r, cm: 40, ch: 30, precip: 0, aod: 0.2,
     samples: [10, 30, 70, 130, 200, 280].map((k) => ({ x: k * 1000, cl: 100, cm: 100, ch: 0 })) });
   assert.ok(s2.Pvis < 15, `blocked ${s2.Pvis}`);
+}
+// 加权统计
+{
+  const w = wstats([10, 40, null], [3, 1, 5]);
+  assert.equal(w.mean, 17.5); assert.equal(w.n, 2); assert.equal(w.min, 10); assert.equal(w.max, 40);
+}
+// 阶梯保持序列（3 小时一个输出）应被时间插值，逐小时序列保持不变
+{
+  const step = Array.from({ length: 48 }, (_, i) => 1000 + 30 * Math.floor(i / 3));
+  const lv = { 850: { z: step.slice(), T: step.map((x) => x / 100) } };
+  const surf = { T2: Array.from({ length: 48 }, (_, i) => i * 0.5), precip: step.map(() => 0.2) };
+  assert.equal(smoothStepped(lv, surf), true);
+  assert.equal(lv[850].z[1], 1010); assert.equal(lv[850].z[4], 1040);
+  assert.equal(surf.T2[5], 2.5);
+  const hourly = { 850: { z: Array.from({ length: 48 }, (_, i) => 1000 + i) } };
+  assert.equal(smoothStepped(hourly, {}), false);
 }
 console.log('✓ 单元测试通过');
 

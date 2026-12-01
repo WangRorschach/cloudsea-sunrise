@@ -3,14 +3,18 @@ import {
   solarPosition, horizonDip, sunriseGeometricTarget, findRise, rayHeight, terrainAngle,
 } from './sun.js';
 
-export const LEVELS = [1000, 975, 950, 925, 900, 850, 800, 750, 700, 600, 500];
+export const LEVELS = [1000, 975, 950, 925, 900, 850, 800, 750, 700, 650, 600, 550, 500];
 
+// w：集合权重，参考各模式在东亚的公开检验技巧（ECMWF 最优，ICON/UKMO 次之）；
+// 气压层少于 10 层的模式（ECMWF/JMA 在 850–700 hPa 间缺层）云顶诊断更粗，在 runForecast 中再乘 0.8。
 export const MODELS = [
-  { id: 'ecmwf_ifs025', name: 'ECMWF IFS', org: '欧洲中期天气预报中心', res: '0.25°' },
-  { id: 'gfs_seamless', name: 'NCEP GFS', org: '美国国家环境预报中心', res: '0.11–0.25°' },
-  { id: 'icon_seamless', name: 'DWD ICON', org: '德国气象局', res: '0.0625–0.125°' },
-  { id: 'cma_grapes_global', name: 'CMA GRAPES', org: '中国气象局', res: '0.125°' },
-  { id: 'jma_seamless', name: 'JMA GSM', org: '日本气象厅', res: '0.25–0.5°' },
+  { id: 'ecmwf_ifs025', name: 'ECMWF IFS', org: '欧洲中期天气预报中心', res: '0.25°', w: 1.5 },
+  { id: 'gfs_seamless', name: 'NCEP GFS', org: '美国国家环境预报中心', res: '0.11–0.25°', w: 1.0 },
+  { id: 'icon_seamless', name: 'DWD ICON', org: '德国气象局', res: '0.0625–0.125°', w: 1.2 },
+  { id: 'ukmo_seamless', name: 'UKMO UM', org: '英国气象局', res: '0.09–0.14°', w: 1.2 },
+  { id: 'meteofrance_seamless', name: 'Météo-France ARPEGE', org: '法国气象局', res: '0.25°', w: 0.9 },
+  { id: 'cma_grapes_global', name: 'CMA GRAPES', org: '中国气象局', res: '0.125°', w: 0.8 },
+  { id: 'jma_seamless', name: 'JMA GSM', org: '日本气象厅', res: '0.25–0.5°', w: 0.7 },
 ];
 
 // 日出光路采样距离（米）
@@ -193,6 +197,8 @@ export function analyzeCloudSea(prof, c) {
 
   // 观测点上方通透度
   r.rhObs = interpAt(prof, c.zObs, 'RH');
+  // 观测点处于云层/雾层之中：云底低于、云顶高于观测点，或观测点高度已接近饱和
+  r.inCloud = (r.ztop != null && r.ztop > c.zObs && (r.zbase == null || r.zbase <= c.zObs + 30)) || (r.rhObs ?? 0) >= 96;
   const Fdry = piecewise(r.rhObs, [[60, 1], [80, 0.85], [90, 0.5], [97, 0.1]])
     * (1 - (0.55 * (c.cm ?? 0)) / 100) * (1 - (0.2 * (c.ch ?? 0)) / 100);
 
@@ -241,6 +247,23 @@ export function analyzeSunrise(c) {
     : piecewise(c.aod, [[0, 0.75], [0.08, 0.95], [0.15, 1], [0.35, 0.95], [0.6, 0.6], [1, 0.3], [2, 0.12]]);
   const glow = 100 * Fcanvas * farT ** 0.8 * Faer * Fp * (1 - 0.7 * inCloud);
   return { Pvis, glow, Ptrans, farT, inCloud, canvas, Fcanvas, Faer, per, lowTop };
+}
+
+// 加权统计：mean 为加权平均，min/max/sd 仍反映全部模式的离散程度
+export function wstats(arr, ws) {
+  let sw = 0;
+  let s = 0;
+  const v = [];
+  arr.forEach((x, k) => {
+    if (x == null || Number.isNaN(x)) return;
+    const w = ws?.[k] ?? 1;
+    if (!(w > 0)) return;
+    sw += w; s += w * x; v.push([x, w]);
+  });
+  if (!v.length) return { mean: null, min: null, max: null, n: 0, sd: null };
+  const mean = s / sw;
+  const sd = Math.sqrt(v.reduce((a, [x, w]) => a + w * (x - mean) ** 2, 0) / sw);
+  return { mean, min: Math.min(...v.map((p) => p[0])), max: Math.max(...v.map((p) => p[0])), n: v.length, sd };
 }
 
 export function stats(arr) {
@@ -303,6 +326,8 @@ function nearestIdx(times, t) {
  */
 export function runForecast({ fc, site, horizon, aq, terrain }) {
   const models = fc.models.filter((m) => m.available);
+  const W = Object.fromEntries(models.map((m) => [m.id,
+    (MODELS.find((x) => x.id === m.id)?.w ?? 1) * ((m.nLevels ?? LEVELS.length) < 10 ? 0.8 : 1)]));
   const sunEl = fc.times.map((t) => solarPosition(t, site.lat, site.lon).elevation);
 
   const hours = fc.times.map((t, i) => {
@@ -320,9 +345,14 @@ export function runForecast({ fc, site, horizon, aq, terrain }) {
       res.prof = prof;
       per[m.id] = res;
     }
-    const st = stats(Object.values(per).map((r) => r.P));
-    const zt = stats(Object.values(per).map((r) => r.ztop));
-    return { t, local: fc.localTimes[i], sunEl: sunEl[i], models: per, P: st, ztop: zt };
+    const ids = Object.keys(per);
+    const ws = ids.map((id) => W[id]);
+    const st = wstats(ids.map((id) => per[id].P), ws);
+    // 云顶只统计确实诊断出云海（P ≥ 8）的模式，否则高悬于山顶之上的云层会把平均云顶抬高
+    const zt = wstats(ids.map((id) => per[id].ztop), ids.map((id, k) => ((per[id].P ?? 0) >= 8 ? ws[k] : 0)));
+    // 山顶身处云雾中的模式（加权）比例
+    const inCloud = wstats(ids.map((id) => (per[id].P == null && per[id].rhObs == null ? null : per[id].inCloud ? 1 : 0)), ws);
+    return { t, local: fc.localTimes[i], sunEl: sunEl[i], models: per, P: st, ztop: zt, inCloud: inCloud.mean, nModels: st.n };
   });
 
   const aqAt = (t) => {
@@ -373,16 +403,18 @@ export function runForecast({ fc, site, horizon, aq, terrain }) {
         };
       }
       const V = Object.values(per);
+      const ws = Object.keys(per).map((id) => W[id]);
+      const stats = (a) => wstats(a, ws);
       const bestIdx = win.length ? win.reduce((a, b) => ((hours[b].P.mean ?? -1) > (hours[a].P.mean ?? -1) ? b : a)) : riseIdx;
       const typeVotes = {};
-      V.forEach((v) => { const ty = v.seaAtRise?.type ?? 'none'; typeVotes[ty] = (typeVotes[ty] ?? 0) + 1; });
+      V.forEach((v, k) => { if ((v.seaAtRise?.P ?? 0) < 8) return; const ty = v.seaAtRise?.type ?? 'none'; typeVotes[ty] = (typeVotes[ty] ?? 0) + ws[k]; });
       return {
         key: d.key, idx: d.idx, geo, rise, riseIdx, win, bestIdx, air, models: per,
         past: rise.time < now - 3600e3,
         sea: stats(V.map((v) => v.sea)),
         vis: stats(V.map((v) => v.sun.Pvis)),
         glow: stats(V.map((v) => v.sun.glow)),
-        ztop: stats(V.map((v) => v.seaAtRise?.ztop)),
+        ztop: wstats(V.map((v) => v.seaAtRise?.ztop), V.map((v, k) => ((v.seaAtRise?.P ?? 0) >= 8 ? ws[k] : 0))),
         cap: stats(V.map((v) => v.seaAtRise?.cap)),
         type: Object.entries(typeVotes).sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'none',
         afterRain: V.some((v) => v.seaAtRise?.notes?.includes('afterRain')),
@@ -397,5 +429,5 @@ export function runForecast({ fc, site, horizon, aq, terrain }) {
     })
     .filter(Boolean);
 
-  return { hours, days, models: models.map((m) => m.id) };
+  return { hours, days, models: models.map((m) => m.id), weights: W };
 }
