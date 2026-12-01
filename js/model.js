@@ -108,16 +108,38 @@ export function layersOf(prof) {
   return lay;
 }
 
+// Valley fog is separately screened using NWP surface data requested at a
+// DEM-selected valley point. Its score is a heuristic *signal*, not a probability
+// and not a cloud-top height. Do not assume summit-level RH2 describes the valley.
+export function diagnoseValleyFog(valley) {
+  const rh = valley?.RH2;
+  const wind = valley?.wind10;
+  const cl = valley?.cl;
+  if (![rh, wind, cl].every(Number.isFinite)) {
+    return { status: 'unknown', score: null, rh: rh ?? null, wind: wind ?? null, cl: cl ?? null };
+  }
+  const moisture = piecewise(rh, [[50, 0], [80, 0.25], [90, 0.55], [95, 0.8], [100, 1]]);
+  const still = piecewise(wind, [[0, 1], [3, 1], [5, 0.8], [8, 0.3], [12, 0.05]]);
+  const cloud = piecewise(cl, [[0, 0.5], [20, 0.75], [50, 1], [100, 1]]);
+  const score = 100 * moisture * still * cloud;
+  const status = ((rh >= 93 && wind <= 6) || (cl >= 30 && rh >= 85 && wind <= 8))
+    ? 'supportive' : rh < 83 && cl <= 5 ? 'weak' : 'mixed';
+  return { status, score, rh, wind, cl };
+}
+
 /**
  * 云海诊断
- * c: { zObs, zValley, cm, ch, precip, rain24, sunElev, wind10 }
+ * c: { zObs, zValley, cl, rh2, valley, cm, ch, precip, rain24, sunElev, wind10 }
  */
 export function analyzeCloudSea(prof, c) {
   const r = {
-    P: null, ztop: null, zbase: null, type: 'none', margin: null,
+    P: null, ztop: null, zbase: null, ztopRange: null, topEstimated: false, type: 'none', margin: null,
+    lowCloud: c.cl ?? null, surfaceRH: c.rh2 ?? null,
+    valleyFog: diagnoseValleyFog(c.valley),
     cap: null, invDT: null, jump: null, rhObs: null, wsObs: null, f: {}, notes: [],
   };
-  if (prof.length < 2) return r;
+  r.validPressureLayers = prof.length;
+  if (prof.length < 2) { r.diagnosis = 'insufficient-profile'; r.diagnosisDetails = '有效气压层少于两层，无法建立低层垂直廓线'; return r; }
   const lay = layersOf(prof);
 
   // A 型：层积云 / 低层云顶（饱和层）
@@ -141,40 +163,50 @@ export function analyzeCloudSea(prof, c) {
     satBase = kb === 0 ? Math.min(prof[0].z, c.zValley) : (prof[kb - 1].z + prof[kb].z) / 2;
     const a = prof[kt];
     const b = prof[kt + 1];
-    if (b) {
-      satTop = a.RH > 90 && b.RH < 90 ? a.z + ((b.z - a.z) * (a.RH - 90)) / (a.RH - b.RH) : a.z + 0.35 * (b.z - a.z);
-    } else satTop = a.z;
-    satF = Math.max(clamp((maxRH - 88) / 8), maxCC / 100) * piecewise(satTop - satBase, [[0, 0.4], [150, 0.7], [400, 1]]);
+    if (b && a.RH > 90 && b.RH < 90) {
+      satTop = a.z + ((b.z - a.z) * (a.RH - 90)) / (a.RH - b.RH);
+      r.ztopRange = [a.z, b.z];
+    } else {
+      // Upper cloud boundary is not resolved: never fabricate a precise top.
+      satTop = null;
+      r.topEstimated = true;
+      r.ztopRange = b ? [a.z, b.z] : [a.z, null];
+    }
+    satF = Math.max(clamp((maxRH - 88) / 8), maxCC / 100) * (satTop == null ? 0.5 : piecewise(satTop - satBase, [[0, 0.4], [150, 0.7], [400, 1]]));
   }
 
   // B 型：辐射雾 / 谷雾（夜间晴空、弱风、近饱和、低层稳定）
   const low = prof[0];
-  const clearSky = 1 - (0.8 * Math.max(c.cm ?? 0, c.ch ?? 0)) / 100;
+  const clearSky = c.cm == null || c.ch == null ? null : 1 - (0.8 * Math.max(c.cm, c.ch)) / 100;
   const dd = low.T - low.Td;
-  const wsLow = low.ws ?? c.wind10 ?? 3;
+  const wsLow = low.ws ?? c.wind10 ?? null;
   const stableLow = lay.length ? piecewise(lay[0].dth, [[0, 0.2], [4, 0.6], [8, 1]]) : 0.3;
   const night = piecewise(c.sunElev, [[-5, 1], [5, 0.9], [15, 0.4], [30, 0.05]]);
-  let fogP = piecewise(dd, [[0, 1], [1.5, 0.8], [3, 0.45], [5, 0.1], [7, 0]])
+  let fogP = wsLow == null || clearSky == null ? null : piecewise(dd, [[0, 1], [1.5, 0.8], [3, 0.45], [5, 0.1], [7, 0]])
     * piecewise(wsLow, [[2, 1], [5, 0.6], [9, 0.15]]) * clearSky * stableLow * night;
-  const afterRain = c.rain24 >= 2 && c.precip < 0.1;
-  if (afterRain) fogP = Math.min(1, fogP * 1.25 + 0.05);
+  const afterRain = c.rain24 != null && c.precip != null && c.rain24 >= 2 && c.precip < 0.1;
+  if (afterRain && fogP != null) fogP = Math.min(1, fogP * 1.25 + 0.05);
   let fogTop = null;
-  if (fogP > 0.05) {
+  if (fogP != null && fogP > 0.05) {
     let top = low.z;
     for (const l of lay) {
       if (l.dth >= 6) top = l.z1;
       else break;
     }
-    fogTop = clamp(top, c.zValley + 100, c.zValley + 500);
+    // An upper pressure level is not a valley-surface observation. Resolve a
+    // fog top only when the lowest valid level is genuinely near valley floor.
+    fogTop = low.z <= c.zValley + 200 && top > low.z ? top : null;
   }
 
   let Fcloud;
-  if (satTop != null && satF >= fogP) {
+  if (satTop != null && satF >= (fogP ?? 0)) {
     Fcloud = satF; r.ztop = satTop; r.zbase = satBase; r.type = 'A';
-  } else if (fogTop != null && fogP > 0.08) {
+  } else if (fogTop != null && fogP != null && fogP > 0.08) {
     Fcloud = fogP; r.ztop = fogTop; r.zbase = c.zValley; r.type = 'B';
+    r.topEstimated = true;
+    r.ztopRange = [low.z, fogTop];
   } else {
-    Fcloud = Math.max(satF, fogP); r.ztop = satTop ?? fogTop; r.zbase = satBase;
+    Fcloud = Math.max(satF, fogP ?? 0); r.ztop = satTop ?? fogTop; r.zbase = satBase;
   }
   if (afterRain && r.type !== 'none') r.notes.push('afterRain');
   if (r.ztop != null) Fcloud *= piecewise(r.ztop - c.zValley, [[0, 0], [80, 0.4], [250, 1]]);
@@ -199,17 +231,69 @@ export function analyzeCloudSea(prof, c) {
   r.rhObs = interpAt(prof, c.zObs, 'RH');
   // 观测点处于云层/雾层之中：云底低于、云顶高于观测点，或观测点高度已接近饱和
   r.inCloud = (r.ztop != null && r.ztop > c.zObs && (r.zbase == null || r.zbase <= c.zObs + 30)) || (r.rhObs ?? 0) >= 96;
-  const Fdry = piecewise(r.rhObs, [[60, 1], [80, 0.85], [90, 0.5], [97, 0.1]])
-    * (1 - (0.55 * (c.cm ?? 0)) / 100) * (1 - (0.2 * (c.ch ?? 0)) / 100);
+  const Fdry = r.rhObs == null || c.cm == null || c.ch == null ? null
+    : piecewise(r.rhObs, [[60, 1], [80, 0.85], [90, 0.5], [97, 0.1]])
+    * (1 - (0.55 * c.cm) / 100) * (1 - (0.2 * c.ch) / 100);
 
   r.wsObs = interpAt(prof, c.zObs, 'ws') ?? c.wind10;
-  const Fwind = r.wsObs == null ? 0.8 : piecewise(r.wsObs, [[4, 1], [8, 0.75], [12, 0.45], [18, 0.15]]);
-  const Fprecip = piecewise(c.precip ?? 0, [[0, 1], [0.1, 0.85], [0.5, 0.45], [2, 0.15]]);
+  const Fwind = r.wsObs == null ? null : piecewise(r.wsObs, [[4, 1], [8, 0.75], [12, 0.45], [18, 0.15]]);
+  const Fprecip = c.precip == null ? null : piecewise(c.precip, [[0, 1], [0.1, 0.85], [0.5, 0.45], [2, 0.15]]);
 
   const lg = (x) => Math.log(Math.max(x, 0.02));
-  const Q = Math.exp(0.35 * lg(Fcap) + 0.3 * lg(Fdry) + 0.15 * lg(Fwind) + 0.2 * lg(Fprecip));
+  const Q = [Fcap, Fdry, Fwind, Fprecip].some((v) => v == null) ? null
+    : Math.exp(0.35 * lg(Fcap) + 0.3 * lg(Fdry) + 0.15 * lg(Fwind) + 0.2 * lg(Fprecip));
   r.f = { cloud: Fcloud, height: Fheight, cap: Fcap, dry: Fdry, wind: Fwind, precip: Fprecip, Q };
-  r.P = 100 * Fcloud * Fheight * Q;
+  // P is an UNCALIBRATED suitability score (0..100), never a verified probability.
+  // Distinguish a genuinely unfavorable (no diagnosed cloud) hour from missing
+  // data or a cloud layer whose upper boundary cannot be resolved.
+  // No saturated levels + negligible valley-fog signal -> score 0, not missing.
+  // Do not equate a dry *pressure-level* column with absence of shallow cloud.
+  // Open-Meteo supplies low cloud cover separately; previously we requested it
+  // but never passed it into this diagnosis, creating artificial zeros.
+  // 5% is a conservative screening threshold, NOT an event probability.
+  const shallowCloudSignal = c.cl != null && c.cl > 5;
+  const nearSurfaceSaturation = c.rh2 != null && c.rh2 >= 95;
+  // A clear summit grid is not evidence of a fog-free valley.
+  // A zero is issued only if both mountain and an independently sampled valley
+  // agree on weak cloud/fog conditions. Otherwise keep the result unresolved.
+  const noCloudEvidence = kb < 0 && fogP != null && fogP <= 0.08
+    && c.cl != null && c.cl <= 5 && !nearSurfaceSaturation
+    && r.valleyFog.status === 'weak';
+  const missingFields = [
+    ['cm', c.cm], ['ch', c.ch], ['precip', c.precip], ['obsRH', r.rhObs], ['obsWind', r.wsObs],
+    // Low-cloud cover is required only before concluding *absence* of shallow cloud.
+    ...(kb < 0 ? [['lowCloud', c.cl]] : []),
+  ].filter(([, v]) => v == null).map(([k]) => k);
+  // A dry upper profile cannot exclude shallow fog in an unsampled valley.
+  const lowCeiling = Math.max(c.zValley + 300, c.zObs);
+  const lowCoverage = low.z <= c.zValley + 300 && prof.at(-1).z >= lowCeiling
+    && lay.every((l) => l.z0 >= lowCeiling || l.z1 - l.z0 <= 650);
+  const insufficientLow = kb < 0 && !lowCoverage;
+  const incompleteEvidence = kb < 0 && r.ztop == null && c.cl == null;
+  const valleyUnavailable = kb < 0 && r.ztop == null && r.valleyFog.status === 'unknown';
+  r.P = Q == null || insufficientLow || incompleteEvidence ? null
+    : r.ztop != null ? 100 * Fcloud * Fheight * Q
+      : noCloudEvidence ? 0 : null;
+  r.diagnosis = Q == null || incompleteEvidence ? 'missing-input'
+    : insufficientLow ? 'insufficient-profile'
+      : r.ztop != null ? 'resolved-cloud'
+      : noCloudEvidence ? 'unfavorable' : 'unresolved-cloud-top';
+  r.missingFields = missingFields;
+  r.diagnosisDetails = r.diagnosis === 'missing-input'
+    ? `关键输入不完整：${missingFields.join(', ') || '评分因子不可计算'}`
+    : insufficientLow ? '谷底至观测点的气压层覆盖不足，无法排除浅层云雾'
+    : r.diagnosis === 'unresolved-cloud-top'
+      ? (r.valleyFog.status === 'supportive'
+        ? `谷地湿度 ${Math.round(r.valleyFog.rh)}%、风速 ${r.valleyFog.wind.toFixed(1)} m/s、低云量 ${Math.round(r.valleyFog.cl)}%；谷雾条件有利，但云顶仍无法确定`
+        : valleyUnavailable ? '谷地独立预报未取得，不能凭山顶晴朗判断山谷无雾'
+        : shallowCloudSignal ? `山顶网格低云量 ${Math.round(c.cl)}%，但气压层未解析出云顶；不能判为零分`
+          : nearSurfaceSaturation ? `山顶附近相对湿度 ${Math.round(c.rh2)}%，可能存在未解析浅层云雾；云顶未知`
+            : '山谷云雾信号不确定，气压层无法确定云顶上界；不强行给出评分')
+      : r.diagnosis === 'unfavorable'
+        ? `气压层未检出低云，低云量 ${Math.round(c.cl)}% 且谷雾诊断偏弱；规则评分 0 不代表绝对不会出现云海`
+        : r.P === 0 && r.margin != null && r.margin <= -200
+          ? '诊断云顶高于观测点至少 200 m：此处无法俯瞰云海，条件评分为零'
+          : '已由成云、云顶高差、封盖、上空通透、风和降水因子计算条件评分';
   return r;
 }
 
@@ -218,6 +302,8 @@ export function analyzeCloudSea(prof, c) {
  * c: { zObs, alphaDeg, sea, cm, ch, precip, samples:[{x,cl,cm,ch}], aod }
  */
 export function analyzeSunrise(c) {
+  const hasDirectionCloud = Array.isArray(c.samples) && c.samples.length >= 3
+    && c.samples.every((s) => s.cl != null && s.cm != null && s.ch != null);
   const lowTop = c.sea?.type === 'A' && c.sea.ztop != null ? clamp(c.sea.ztop, 800, 3000) : 2000;
   const per = c.samples.map((s) => {
     const H = rayHeight(s.x, c.zObs, c.alphaDeg);
@@ -230,22 +316,23 @@ export function analyzeSunrise(c) {
     return { x: s.x, H, t, cl: s.cl, cm: s.cm, ch: s.ch };
   });
   const meanLn = (arr) => (arr.length ? arr.reduce((a, p) => a + Math.log(Math.max(p.t, 0.02)), 0) / arr.length : 0);
-  const Ptrans = Math.exp(1.5 * meanLn(per));
+  const Ptrans = hasDirectionCloud ? Math.exp(1.5 * meanLn(per)) : null;
 
   let inCloud = 0;
   if (c.sea?.margin != null) inCloud = piecewise(c.sea.margin, [[-150, 1], [0, 0.6], [80, 0]]) * clamp((c.sea.f.cloud ?? 0) * 1.2);
   if (c.sea?.rhObs != null) inCloud = Math.max(inCloud, piecewise(c.sea.rhObs, [[93, 0], [98, 0.7], [100, 0.9]]));
 
-  const Fp = piecewise(c.precip ?? 0, [[0, 1], [0.1, 0.8], [0.5, 0.35], [2, 0.1]]);
-  const Pvis = 100 * Ptrans * (1 - inCloud) * Fp;
+  const Fp = c.precip == null ? null : piecewise(c.precip, [[0, 1], [0.1, 0.8], [0.5, 0.35], [2, 0.1]]);
+  const Pvis = Ptrans == null || Fp == null ? null : 100 * Ptrans * (1 - inCloud) * Fp;
 
-  const canvas = 100 * (1 - (1 - (c.cm ?? 0) / 100) * (1 - (c.ch ?? 0) / 100));
-  const Fcanvas = piecewise(canvas, [[0, 0.12], [15, 0.45], [30, 0.9], [60, 1], [80, 0.6], [95, 0.25], [100, 0.12]]);
+  const canvas = c.cm == null || c.ch == null ? null : 100 * (1 - (1 - c.cm / 100) * (1 - c.ch / 100));
+  const Fcanvas = canvas == null ? null : piecewise(canvas, [[0, 0.12], [15, 0.45], [30, 0.9], [60, 1], [80, 0.6], [95, 0.25], [100, 0.12]]);
   const far = per.filter((p) => p.x >= 120000);
-  const farT = far.length ? Math.exp(meanLn(far)) : Ptrans;
+  const farT = hasDirectionCloud && far.length ? Math.exp(meanLn(far)) : null;
   const Faer = c.aod == null ? 0.85
     : piecewise(c.aod, [[0, 0.75], [0.08, 0.95], [0.15, 1], [0.35, 0.95], [0.6, 0.6], [1, 0.3], [2, 0.12]]);
-  const glow = 100 * Fcanvas * farT ** 0.8 * Faer * Fp * (1 - 0.7 * inCloud);
+  const glow = Fcanvas == null || farT == null || Fp == null ? null
+    : 100 * Fcanvas * farT ** 0.8 * Faer * Fp * (1 - 0.7 * inCloud);
   return { Pvis, glow, Ptrans, farT, inCloud, canvas, Fcanvas, Faer, per, lowTop };
 }
 
@@ -267,7 +354,7 @@ export function wstats(arr, ws) {
 }
 
 export function stats(arr) {
-  const v = arr.filter((x) => x != null && !Number.isNaN(x));
+  const v = arr.filter((x) => x != null && Number.isFinite(x));
   if (!v.length) return { mean: null, min: null, max: null, n: 0, sd: null };
   const mean = v.reduce((a, b) => a + b, 0) / v.length;
   const sd = Math.sqrt(v.reduce((a, b) => a + (b - mean) ** 2, 0) / v.length);
@@ -324,10 +411,21 @@ function nearestIdx(times, t) {
  * aq: {times, aod, pm25, dust} | null
  * terrain: [{x,z}] 沿日出方位的地形剖面
  */
-export function runForecast({ fc, site, horizon, aq, terrain }) {
+export function runForecast({ fc, site, horizon, aq, terrain, valley = null }) {
   const models = fc.models.filter((m) => m.available);
   const W = Object.fromEntries(models.map((m) => [m.id,
     (MODELS.find((x) => x.id === m.id)?.w ?? 1) * ((m.nLevels ?? LEVELS.length) < 10 ? 0.8 : 1)]));
+  const valleyTimes = valley?.localTimes ? new Map(valley.localTimes.map((time, i) => [time, i])) : null;
+  const valleyAt = (id, i) => {
+    const k = valleyTimes?.get(fc.localTimes[i]);
+    const surf = valley?.models?.[id];
+    if (k == null || !surf) return null;
+    return {
+      RH2: surf.RH2?.[k] ?? null, T2: surf.T2?.[k] ?? null,
+      cl: surf.cl?.[k] ?? null, wind10: surf.wind10?.[k] ?? null,
+      precip: surf.precip?.[k] ?? null,
+    };
+  };
   const sunEl = fc.times.map((t) => solarPosition(t, site.lat, site.lon).elevation);
 
   const hours = fc.times.map((t, i) => {
@@ -335,11 +433,17 @@ export function runForecast({ fc, site, horizon, aq, terrain }) {
     for (const m of models) {
       const s = m.surf;
       let rain24 = 0;
-      for (let j = Math.max(0, i - 24); j < i; j++) rain24 += s.precip?.[j] ?? 0;
+      for (let j = Math.max(0, i - 24); j < i; j++) {
+        const rain = s.precip?.[j];
+        if (rain == null) { rain24 = null; break; }
+        rain24 += rain;
+      }
       const prof = buildProfile(m, i, site.zValley);
       const res = analyzeCloudSea(prof, {
         zObs: site.zObs, zValley: site.zValley,
-        cm: s.cm?.[i], ch: s.ch?.[i], precip: s.precip?.[i] ?? 0,
+        valley: valleyAt(m.id, i),
+        cl: s.cl?.[i] ?? null, rh2: s.RH2?.[i] ?? null,
+        cm: s.cm?.[i], ch: s.ch?.[i], precip: s.precip?.[i] ?? null,
         rain24, sunElev: sunEl[i], wind10: s.wind10?.[i],
       });
       res.prof = prof;
@@ -348,8 +452,7 @@ export function runForecast({ fc, site, horizon, aq, terrain }) {
     const ids = Object.keys(per);
     const ws = ids.map((id) => W[id]);
     const st = wstats(ids.map((id) => per[id].P), ws);
-    // 云顶只统计确实诊断出云海（P ≥ 8）的模式，否则高悬于山顶之上的云层会把平均云顶抬高
-    const zt = wstats(ids.map((id) => per[id].ztop), ids.map((id, k) => ((per[id].P ?? 0) >= 8 ? ws[k] : 0)));
+    const zt = wstats(ids.map((id) => per[id].ztop), ws);
     // 山顶身处云雾中的模式（加权）比例
     const inCloud = wstats(ids.map((id) => (per[id].P == null && per[id].rhObs == null ? null : per[id].inCloud ? 1 : 0)), ws);
     return { t, local: fc.localTimes[i], sunEl: sunEl[i], models: per, P: st, ztop: zt, inCloud: inCloud.mean, nModels: st.n };
@@ -370,13 +473,21 @@ export function runForecast({ fc, site, horizon, aq, terrain }) {
       if (!rise) return null;
       const riseIdx = nearestIdx(fc.times, rise.time);
       const win = d.idx.filter((i) => fc.times[i] >= rise.time - 100 * 60e3 && fc.times[i] <= rise.time + 50 * 60e3);
-      const air = aqAt(rise.time);
+      const bestIdx = win.reduce((best, i) => {
+      const candidate = hours[i].P;
+      if (candidate.mean == null) return best;
+      if (best == null) return i;
+      const current = hours[best].P;
+      return candidate.mean > current.mean || (candidate.mean === current.mean && candidate.n > current.n) ? i : best;
+    }, null);
+    const cloudHour = hours[bestIdx ?? riseIdx];
+    const air = aqAt(rise.time);
       const hp = horizon?.points?.filter((p) => p.day === dayIndex) ?? [];
       const hk = horizon?.times?.length ? nearestIdx(horizon.times, rise.time) : -1;
 
       const per = {};
       for (const m of models) {
-        const seaVals = win.map((i) => hours[i].models[m.id]?.P).filter((x) => x != null);
+        const seaAtBest = cloudHour.models[m.id];
         const seaAtRise = hours[riseIdx].models[m.id];
         const s = m.surf;
         const samples = hp.map((p) => ({
@@ -387,15 +498,19 @@ export function runForecast({ fc, site, horizon, aq, terrain }) {
         })).filter((p) => p.cl != null || p.cm != null);
         const sun = analyzeSunrise({
           zObs: site.zObs, alphaDeg: geo.alpha, sea: seaAtRise,
-          cm: s.cm?.[riseIdx], ch: s.ch?.[riseIdx], precip: s.precip?.[riseIdx] ?? 0,
+          cm: s.cm?.[riseIdx], ch: s.ch?.[riseIdx], precip: s.precip?.[riseIdx] ?? null,
           samples, aod: air.aod,
         });
-        if (geo.blocked) sun.Pvis *= piecewise(geo.terrainAngle - -geo.dip, [[0, 1], [1, 0.9], [3, 0.75]]);
+        if (geo.blocked && sun.Pvis != null) sun.Pvis *= piecewise(geo.terrainAngle + geo.dip, [[0, 1], [1, 0.9], [3, 0.75]]);
         const T2 = s.T2?.[riseIdx];
         const ws = seaAtRise?.wsObs ?? s.wind10?.[riseIdx];
         per[m.id] = {
-          sea: seaVals.length ? Math.max(...seaVals) : null,
-          seaAtRise, sun,
+          sea: bestIdx == null ? null : seaAtBest.P,
+          seaAtBest, seaAtRise, sun,
+          lowCloud: s.cl?.[riseIdx] ?? null,
+          nearSurfaceRH: s.RH2?.[riseIdx] ?? null,
+          pressureLevelCount: seaAtRise.validPressureLayers,
+          valleyFog: seaAtRise.valleyFog,
           hike: {
             T: T2, ws, gust: s.gust?.[riseIdx], feels: T2 != null && ws != null ? windChill(T2, ws) : null,
             frz: s.frz?.[riseIdx], vis: s.vis?.[riseIdx], precip: s.precip?.[riseIdx],
@@ -405,26 +520,34 @@ export function runForecast({ fc, site, horizon, aq, terrain }) {
       const V = Object.values(per);
       const ws = Object.keys(per).map((id) => W[id]);
       const stats = (a) => wstats(a, ws);
-      const bestIdx = win.length ? win.reduce((a, b) => ((hours[b].P.mean ?? -1) > (hours[a].P.mean ?? -1) ? b : a)) : riseIdx;
+      const scoredK = V.map((v, k) => k).filter((k) => bestIdx != null && Number.isFinite(V[k].seaAtBest?.P));
+      const scored = scoredK.map((k) => V[k].seaAtBest);
+      const sstats = (a) => wstats(a, scoredK.map((k) => ws[k]));
       const typeVotes = {};
-      V.forEach((v, k) => { if ((v.seaAtRise?.P ?? 0) < 8) return; const ty = v.seaAtRise?.type ?? 'none'; typeVotes[ty] = (typeVotes[ty] ?? 0) + ws[k]; });
+      scoredK.forEach((k) => { const ty = V[k].seaAtBest.type; typeVotes[ty] = (typeVotes[ty] ?? 0) + ws[k]; });
       return {
         key: d.key, idx: d.idx, geo, rise, riseIdx, win, bestIdx, air, models: per,
         past: rise.time < now - 3600e3,
         sea: stats(V.map((v) => v.sea)),
+        lowCloud: stats(V.map((v) => v.lowCloud)),
+        nearSurfaceRH: stats(V.map((v) => v.nearSurfaceRH)),
+        valleyRH: stats(V.map((v) => v.valleyFog?.rh)),
+        valleyLowCloud: stats(V.map((v) => v.valleyFog?.cl)),
+        valleyFogIndex: stats(V.map((v) => v.valleyFog?.score)),
+        valleyFogVotes: V.filter((v) => v.valleyFog?.status === 'supportive').length,
         vis: stats(V.map((v) => v.sun.Pvis)),
         glow: stats(V.map((v) => v.sun.glow)),
-        ztop: wstats(V.map((v) => v.seaAtRise?.ztop), V.map((v, k) => ((v.seaAtRise?.P ?? 0) >= 8 ? ws[k] : 0))),
-        cap: stats(V.map((v) => v.seaAtRise?.cap)),
+        ztop: sstats(scored.map((r) => r.ztop)),
+        cap: sstats(scored.map((r) => r.cap)),
         type: Object.entries(typeVotes).sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'none',
-        afterRain: V.some((v) => v.seaAtRise?.notes?.includes('afterRain')),
+        afterRain: scored.some((r) => r.notes.includes('afterRain')),
         hike: {
           T: stats(V.map((v) => v.hike.T)), feels: stats(V.map((v) => v.hike.feels)),
           ws: stats(V.map((v) => v.hike.ws)), gust: stats(V.map((v) => v.hike.gust)),
           frz: stats(V.map((v) => v.hike.frz)), precip: stats(V.map((v) => v.hike.precip)),
         },
         factors: Object.fromEntries(['cloud', 'height', 'cap', 'dry', 'wind', 'precip']
-          .map((k) => [k, stats(V.map((v) => v.seaAtRise?.f?.[k]))])),
+          .map((k) => [k, sstats(scored.map((r) => r.f[k]))])),
       };
     })
     .filter(Boolean);

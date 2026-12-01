@@ -1,6 +1,6 @@
 // 云海详细预报：逐小时集合诊断汇总、云海时段识别、7×24 热力图、逐时表、周边观景点与云顶对比、覆盖面积
-import { MODELS, wstats } from './model.js';
-import { fetchElevations } from './data.js';
+import { MODELS, stats, wstats } from './model.js?v=20261201-r9';
+import { fetchElevations } from './data.js?v=20261201-r9';
 import { destination } from './sun.js';
 
 const r0 = (x, s = '') => (x == null || Number.isNaN(x) ? '—' : `${Math.round(x)}${s}`);
@@ -17,8 +17,9 @@ const LIMIT_TXT = {
   wind: '观测高度风大，云面易被吹散',
   precip: '有降水',
   fog: '山顶身处云雾中，云顶高于观测点',
+  far: '云顶远低于观测点，云海偏远偏薄',
 };
-const SEA_ON = 20; // 集合概率 ≥20% 记为“有云海”时段
+const SEA_ON = 20; // 未校准条件指数 >=20 的时段（不是发生概率）
 
 // 某一小时的多模式汇总
 export function hourAgg(res, fc, i) {
@@ -30,7 +31,9 @@ export function hourAgg(res, fc, i) {
   const votes = {};
   V.forEach(([, r]) => { if ((r.P ?? 0) >= 8) votes[r.type] = (votes[r.type] ?? 0) + 1; });
   const type = Object.entries(votes).sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'none';
-  const wc = V.map(([, r], k) => (r.ztop != null && (r.P ?? 0) >= 8 ? W[k] : 0));
+  // 云底、云顶用同一组模式平均，避免两者来自不同模式而出现“云底高于云顶”
+  const paired = V.map(([, r], k) => (r.ztop != null && r.zbase != null ? W[k] : 0));
+  const wc = paired.some((w) => w > 0) ? paired : W;
   const fog = V.filter(([, r]) => r.inCloud);
   const wf = V.map(([, r], k) => (r.inCloud ? W[k] : 0));
   const inCloud = h.inCloud ?? 0;
@@ -50,12 +53,11 @@ export function hourAgg(res, fc, i) {
     cap: stats(V.map(([, r]) => r.cap)),
     ws: stats(V.map(([, r]) => r.wsObs)),
     cl: surf('cl'), cm: surf('cm'), precip: surf('precip'), T2: surf('T2'),
-    f, limit: limit ? { key: limit[0], v: limit[1], txt: LIMIT_TXT[limit[0]] } : null,
+    f, limit: limit ? { key: limit[0], v: limit[1], txt: limit[0] === 'height' && (stats(V.map(([, r]) => r.margin)).mean ?? 0) > 600 ? LIMIT_TXT.far : LIMIT_TXT[limit[0]] } : null,
     perModel: Object.fromEntries(V.filter(([, r]) => r.P != null).map(([id, r]) => [id, r.P])),
   };
 }
 
-const stats = (a) => wstats(a);
 
 // 某日（当地日期）的云海时段
 export function dayEpisodes(res, fc, key) {
@@ -87,7 +89,7 @@ export function dayEpisodes(res, fc, key) {
 
 const hh = (local) => local.slice(11, 13);
 
-// 热力图色阶：深夜蓝 → 灰蓝 → 云白（≥70% 略带暖色，表示“很可能”）
+// 热力图色阶：深夜蓝 → 灰蓝 → 云白（≥70/100 略带暖色，仅表示指数较高）
 const STOPS = [[0, [24, 35, 58]], [10, [38, 55, 86]], [25, [70, 98, 140]], [45, [140, 168, 205]], [65, [222, 232, 246]], [85, [255, 246, 222]]];
 function heatColor(p, night) {
   let k = 1;
@@ -104,25 +106,32 @@ export function summaryHtml(res, fc, site, day, hm) {
   const eps = dayEpisodes(res, fc, day.key);
   const riseAgg = hourAgg(res, fc, day.riseIdx);
   const out = [];
-  if (!eps.length) {
+  const unknownHours = day.idx.filter((i) => res.hours[i].P.mean == null).length;
+  const validHours = day.idx.length - unknownHours;
+  if (!eps.length && !validHours) {
+    out.push('<p class="cs-lead none">当天所有有效时段的云海条件指数均无法计算：可能是气压层资料缺失，或低云存在但云顶没有有效上界。无法计算并不等于没有云海。</p>');
+  } else if (!eps.length && unknownHours > validHours) {
+    out.push(`<p class="cs-lead none">当天仅 ${validHours}/${day.idx.length} 个小时有有效云海条件评分，其余 ${unknownHours} 小时因资料或云顶上界不足无法判断。不能称为全天无云海。</p>`);
+  } else if (!eps.length) {
     const pk = day.idx.reduce((a, b) => ((res.hours[b].P.mean ?? 0) > (res.hours[a].P.mean ?? 0) ? b : a), day.idx[0]);
     const a = hourAgg(res, fc, pk);
-    out.push(`<p class="cs-lead none">当天<b>没有明显的云海时段</b>（全天集合概率均低于 ${SEA_ON}%，最高 ${r0(a.P.mean, '%')}，出现在 ${hh(a.local)} 时）。</p>`);
+    out.push(`<p class="cs-lead none">已评分的 ${validHours} 个小时中没有达到云海条件阈值 ${SEA_ON}/100（最高 ${r0(a.P.mean, '/100')}，出现在 ${hh(a.local)} 时）${unknownHours ? `；另外 ${unknownHours} 小时无法计算` : ''}。这不是事件出现概率。</p>`);
     if (a.limit) out.push(`<p>主要限制因子：<b>${a.limit.txt}</b>（因子值 ${a.limit.v.toFixed(2)}，1 为最有利）。</p>`);
   } else {
-    out.push(`<p class="cs-lead">当天有 <b>${eps.length}</b> 个云海时段：</p><ol class="cs-eps">${eps.map((e) => {
+    out.push(`<p class="cs-lead">当天有 <b>${eps.length}</b> 个云海条件有利时段：</p><ol class="cs-eps">${eps.map((e) => {
       const H = res.hours;
       const pk = e.peakAgg;
       const rel = e.ztop.mean != null ? site.zObs - e.ztop.mean : null;
       const relTxt = rel == null ? '' : rel >= 0 ? `，比观测点<b>低约 ${r0(rel)} m</b>（可俯瞰）` : `，<b>高于观测点 ${r0(-rel)} m</b>（会身处云中）`;
-      const models = Object.entries(pk.perModel).map(([id, p]) => `${mName(id)} ${r0(p)}%`).join('、');
+      const models = Object.entries(pk.perModel).map(([id, p]) => `${mName(id)} ${r0(p)}/100`).join('、');
       return `<li><b>${hh(H[e.start].local)}:00 – ${hh(H[e.end].local)}:59</b> · ${TYPE_TXT[e.type]}<br>
         云顶 <b>${r0(e.ztop.min)}–${r0(e.ztop.max)} m</b>${e.zbase.mean != null ? `，云底约 ${r0(e.zbase.mean)} m` : ''}${relTxt}。<br>
-        峰值 <b>${hh(pk.local)} 时 ${r0(pk.P.mean, '%')}</b>（${models}）${e.clearAt ? `；预计 ${hm(e.clearAt)} 前后减弱` : ''}。</li>`;
+        峰值 <b>${hh(pk.local)} 时 ${r0(pk.P.mean, '/100')}</b>（${models}）${e.clearAt ? `；预计 ${hm(e.clearAt)} 前后减弱` : ''}。</li>`;
     }).join('')}</ol>`);
   }
   if (riseAgg.inCloud >= 0.5) out.push(`<p class="cs-fog">⚠ 日出时 <b>${riseAgg.nFog}/${riseAgg.nModels}</b> 个模式显示观测点<b>身处云雾中</b>${riseAgg.fogTop.mean != null ? `（云顶约 ${r0(riseAgg.fogTop.mean)} m）` : ''}，看不到云海，可考虑更高的观景点或等待云层下沉。</p>`);
-  out.push(`<p>日出 ${hm(day.rise.time)} 时：云海概率 <b>${r0(riseAgg.P.mean, '%')}</b>（${riseAgg.nModels} 个模式加权，范围 ${r0(riseAgg.P.min)}–${r0(riseAgg.P.max)}%）${riseAgg.ztop.mean != null && (riseAgg.P.mean ?? 0) >= 8 && riseAgg.inCloud < 0.5 ? `，云顶 ${r0(riseAgg.ztop.mean)} m` : ''}；观测高度相对湿度 ${r0(riseAgg.rh.mean, '%')}，低云量 ${r0(riseAgg.cl.mean, '%')}${riseAgg.limit && (riseAgg.P.mean ?? 0) < 40 ? `；最主要的限制是“${riseAgg.limit.txt}”` : ''}。</p>`);
+  if (unknownHours && eps.length) out.push(`<p>另有 ${unknownHours} 个小时没有足够气象资料或云顶边界，不能据此判定无云海。</p>`);
+  out.push(`<p>日出 ${hm(day.rise.time)} 时：云海条件指数 <b>${r0(riseAgg.P.mean, '/100')}</b>（${riseAgg.nModels} 个模式加权，范围 ${r0(riseAgg.P.min)}–${r0(riseAgg.P.max)}/100）${riseAgg.ztop.mean != null && (riseAgg.P.mean ?? 0) >= 8 && riseAgg.inCloud < 0.5 ? `，云顶 ${r0(riseAgg.ztop.mean)} m` : ''}；观测高度相对湿度 ${r0(riseAgg.rh.mean, '%')}，低云量 ${r0(riseAgg.cl.mean, '%')}${riseAgg.limit && (riseAgg.P.mean ?? 0) < 40 ? `；最主要的限制是“${riseAgg.limit.txt}”` : ''}。</p>`);
   return out.join('');
 }
 
@@ -139,12 +148,12 @@ export function heatmapHtml(res, days, { selected, dayLabel, relDay }) {
       const i = byKey.get(key);
       if (i == null) return '<span class="hm-c na"></span>';
       const h = res.hours[i];
-      const p = h.P.mean ?? 0;
+      const p = h.P.mean;
       const zt = h.ztop.mean;
       const night = h.sunEl < -6;
       const fog = (h.inCloud ?? 0) >= 0.5;
-      const tip = `${L.md} ${k}时 · 云海 ${Math.round(p)}%（${r0(h.P.min)}–${r0(h.P.max)}%）${zt != null && p >= 8 ? ` · 云顶 ${Math.round(zt)} m` : ''}${fog ? ' · 山顶在云雾中' : ''}`;
-      return `<span class="hm-c${night ? ' night' : ''}${fog ? ' fog' : ''}${k === +riseH ? ' rise' : ''}${i === selected ? ' sel' : ''}" data-i="${i}" title="${tip}" style="background:${heatColor(p, night)};color:${p >= 45 ? '#0b1220' : '#dfe8f6'}">${p >= 15 ? Math.round(p) : ''}</span>`;
+      const tip = `${L.md} ${k}时 · 云海条件指数 ${r0(p)}/100（${r0(h.P.min)}–${r0(h.P.max)}/100） · 有效 ${h.P.n}/${res.models.length} 模式${zt != null && p >= 8 && !fog ? ` · 云顶 ${Math.round(zt)} m` : ''}${fog ? ' · 山顶在云雾中' : ''}`;
+      return `<span class="hm-c${night ? ' night' : ''}${fog ? ' fog' : ''}${k === +riseH ? ' rise' : ''}${i === selected ? ' sel' : ''}" data-i="${i}" title="${tip}" style="background:${p == null ? 'rgba(110,120,145,.18)' : heatColor(p, night)};color:${p != null && p >= 45 ? '#0b1220' : '#dfe8f6'}">${p == null ? '–' : p < 0.5 ? '0' : Math.round(p)}</span>`;
     }).join('');
     return `<div class="hm-row${d.past ? ' past' : ''}"><span class="hm-d">${relDay(d.key) ?? L.w}<small>${L.md}</small></span>${cells}</div>`;
   }).join('');
@@ -158,8 +167,8 @@ export function hourTableHtml(res, fc, site, day, selected) {
   const rows = [];
   for (let i = first; i <= last; i++) {
     const a = hourAgg(res, fc, i);
-    const p = a.P.mean ?? 0;
-    const has = p >= 8 && a.ztop.mean != null;
+    const p = a.P.mean;
+    const has = a.ztop.mean != null;
     const fog = a.inCloud >= 0.5;
     const rel = has ? site.zObs - a.ztop.mean : null;
     const pos = fog ? `<span class="bad">在云雾中 ${a.nFog}/${a.nModels}</span>` : !has ? '—' : rel >= 150 ? `<span class="ok">云上 +${r0(rel)}</span>` : rel >= 0 ? `<span class="warn">贴近 +${r0(rel)}</span>` : `<span class="bad">云中 ${r0(rel)}</span>`;
@@ -167,7 +176,7 @@ export function hourTableHtml(res, fc, site, day, selected) {
     rows.push(`<tr data-i="${i}" class="${i === day.riseIdx ? 'rise' : ''}${i === selected ? ' sel' : ''}${fog ? ' fog' : ''}">
       <td>${a.local.slice(5, 10).replace('-', '/')} <b>${hh(a.local)}时</b>${i === day.riseIdx ? ' <i class="rise-dot" title="日出">☀</i>' : ''}</td>
       <td>${r0(a.sunEl, '°')}</td>
-      <td><span class="pbar" style="--p:${p / 100}"><b>${r0(p)}</b></span><small>${r0(a.P.min)}–${r0(a.P.max)}</small></td>
+      <td><span class="pbar" style="--p:${(p ?? 0) / 100}"><b>${r0(p)}</b></span><small>${r0(a.P.min)}–${r0(a.P.max)}</small></td>
       <td>${fog ? '山顶云雾' : has ? TYPE_TXT[a.type].replace('云海', '').replace(' / 谷雾型', '') : '—'}</td>
       <td>${fog ? (a.fogTop.mean != null ? `顶 ${r0(a.fogTop.mean)}` : '—') : has ? `${r0(a.zbase.mean)}–${r0(a.ztop.mean)}` : '—'}</td>
       <td>${fog ? '—' : r0(thick)}</td>
@@ -177,10 +186,10 @@ export function hourTableHtml(res, fc, site, day, selected) {
       <td>${r1(a.cap.mean)}</td>
       <td>${r1(a.ws.mean)}</td>
       <td>${r1(a.precip.mean)}</td>
-      <td class="lim">${p >= 60 ? '<span class="ok">条件理想</span>' : a.limit ? esc(a.limit.txt) : '—'}</td>
+      <td class="lim">${p == null ? '无法计算' : p >= 60 ? '<span class="ok">条件较有利</span>' : a.limit ? esc(a.limit.txt) : '条件不利'}</td>
     </tr>`);
   }
-  return `<table class="cs-table"><thead><tr><th>时刻</th><th>太阳</th><th>云海概率 %</th><th>类型</th><th>云底–云顶 m</th><th>厚度 m</th><th>观测点相对云顶</th><th>低云量</th><th>山顶 RH</th><th>逆温 K/km</th><th>风 m/s</th><th>降水 mm</th><th>主要限制</th></tr></thead><tbody>${rows.join('')}</tbody></table>`;
+  return `<table class="cs-table"><thead><tr><th>时刻</th><th>太阳</th><th>云海条件指数 /100</th><th>类型</th><th>云底–云顶 m</th><th>厚度 m</th><th>观测点相对云顶</th><th>低云量</th><th>山顶 RH</th><th>逆温 K/km</th><th>风 m/s</th><th>降水 mm</th><th>主要限制</th></tr></thead><tbody>${rows.join('')}</tbody></table>`;
 }
 
 // 观测点周边地形网格（半径 10 km，用于估算云海覆盖面积与露出云面的山峰）
@@ -224,7 +233,7 @@ export async function nearbySpots(site, pois, km = 12) {
 
 export function spotsHtml(spots, a, site) {
   if (!spots?.length) return '<p class="empty">附近 12 km 内没有收录的山峰、观景台或客栈。</p>';
-  const has = (a.P.mean ?? 0) >= 8 && a.ztop.mean != null;
+  const has = a.ztop.mean != null;
   const zt = a.ztop.mean;
   const rows = [...spots].sort((x, y) => y.ele - x.ele).slice(0, 16).map((p) => {
     const rel = has ? p.ele - zt : null;

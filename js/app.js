@@ -1,10 +1,10 @@
 // 页面控制：加载流程、面板渲染、地图与图表联动、观测记录
 /* global maplibregl */
-import { MODELS, runForecast } from './model.js';
+import { MODELS, runForecast } from './model.js?v=20261201-r9';
 import { findRise } from './sun.js';
 import {
-  fetchSiteTerrain, fetchForecast, fetchHorizon, fetchAirQuality, fetchTerrainProfile,
-} from './data.js';
+  fetchSiteTerrain, fetchForecast, fetchValleyForecast, fetchHorizon, fetchAirQuality, fetchTerrainProfile,
+} from './data.js?v=20261201-r9';
 import { SPOTS } from './spots.js';
 import * as M from './map.js';
 import { drawTimeline, drawProfile, drawHorizon, drawCloudLayer, modelColor } from './charts.js';
@@ -17,10 +17,20 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const r0 = (x, s = '') => (x == null || Number.isNaN(x) ? '—' : `${Math.round(x)}${s}`);
 const r1 = (x, s = '') => (x == null || Number.isNaN(x) ? '—' : `${x.toFixed(1)}${s}`);
 const modelName = (id) => MODELS.find((m) => m.id === id)?.name ?? id;
+const scoreText = (p) => p == null ? '—' : p > 0 && p < 0.5 ? '<1' : String(Math.round(p));
+const diagnosticLabel = (r) => r?.diagnosisDetails ?? '无有效气压层或该模式暂未提供此时段资料';
+const dailyDataNote = (d) => {
+  const ms = Object.values(d.models ?? {});
+  const unresolved = ms.filter((m) => m.seaAtBest?.diagnosis === 'unresolved-cloud-top').length;
+  const missing = ms.filter((m) => ['missing-input', 'insufficient-profile'].includes(m.seaAtBest?.diagnosis)).length;
+  const known = d.sea.n;
+  return known ? `有效评分 ${known}/${ms.length} 模式${unresolved || missing ? ` · 云顶未解 ${unresolved} · 输入不足 ${missing}` : ''}`
+    : `无法计算：云顶未解 ${unresolved} · 资料不足 ${missing}`;
+};
 const WEEK = '日一二三四五六';
 
 const S = {
-  site: null, res: null, fc: null, terrain: null, ter: null,
+  site: null, res: null, fc: null, valley: null, terrain: null, ter: null,
   day: 0, hour: 0, model: null, loading: 0, playTimer: null, grid: null, spots: null, aggCache: new Map(),
 };
 const agg = (i) => {
@@ -58,6 +68,7 @@ async function loadSite(input, { fly = true } = {}) {
   stopPlay();
   const site = { name: input.name, lat: +input.lat, lon: +input.lon, preset: input.preset ?? null, zObs: input.zObs ?? null };
   S.site = site;
+  S.valley = null;
   M.setSite(site, { fly });
   $('#q').value = '';
   $('#days').innerHTML = '<div class="skeleton"></div>'.repeat(5);
@@ -70,6 +81,7 @@ async function loadSite(input, { fly = true } = {}) {
     site.dem = ter.dem;
     if (site.zObs == null) site.zObs = site.preset ?? ter.dem ?? 0;
     site.zValley = Math.min(ter.valley ?? site.zObs - 300, site.zObs - 50);
+    site.valleySample = ter.valleyPoint?.z < site.zObs - 50 ? ter.valleyPoint : null;
     $('#alt').value = Math.round(site.zObs);
     writeHash();
     renderSite();
@@ -79,13 +91,18 @@ async function loadSite(input, { fly = true } = {}) {
 
     status(`下载 ${MODELS.length} 个全球模式的气压层廓线与地面要素…`);
     const ids = MODELS.map((m) => m.id);
-    const [fc, aq] = await Promise.all([
+    const [fc, aq, valley] = await Promise.all([
       fetchForecast(site.lat, site.lon, site.zObs, ids),
       fetchAirQuality(site.lat, site.lon).catch(() => null),
+      fetchValleyForecast(site.valleySample, ids).catch((err) => {
+        console.warn('谷地独立天气样本加载失败：将保留未知状态，不伪造零分', err);
+        return null;
+      }),
     ]);
     if (job !== S.loading) return;
     S.fc = fc;
-    const pre = runForecast({ fc, site, horizon: null, aq, terrain: null });
+    S.valley = valley;
+    const pre = runForecast({ fc, site, horizon: null, aq, terrain: null, valley });
     if (!pre.models.length) throw new Error('该位置暂无可用的模式气压层数据');
     const az = pre.days.map((d) => d.geo.sea.azimuth);
     const refAz = pre.days.find((d) => !d.past)?.geo.sea.azimuth ?? az[0];
@@ -97,7 +114,7 @@ async function loadSite(input, { fly = true } = {}) {
     ]);
     if (job !== S.loading) return;
     S.terrain = terrain;
-    S.res = runForecast({ fc, site, horizon, aq, terrain });
+    S.res = runForecast({ fc, site, horizon, aq, terrain, valley });
     S.aggCache = new Map();
     S.horizonOk = !!horizon;
     O.snapshotForecast(site, S.res.days);
@@ -147,11 +164,13 @@ function renderSite() {
       <div>观测海拔<b>${r0(s.zObs, ' m')}</b></div>
       <div>DEM 海拔<b>${r0(s.dem, ' m')}</b></div>
       <div>周边谷底<b>${r0(s.zValley, ' m')}</b></div>
+      <div>谷地预报采样<b>${s.valleySample ? `${r0(s.valleySample.z)} m` : '不可用'}</b></div>
       <div>相对高差<b>${r0(rel, ' m')}</b></div>
       <div>模式格点<b>${fc ? r0(fc.gridElevation, ' m') : '—'}</b></div>
       <div>可用模式<b>${S.res ? `${S.res.models.length} / ${MODELS.length}` : '—'}</b></div>
     </div></details>
-    ${warn.map((w) => `<div class="warnline">⚠ ${w}</div>`).join('')}`;
+    ${warn.map((w) => `<div class="warnline">⚠ ${w}</div>`).join('')}
+    ${s.valleySample && S.res ? `<div class="warnline">低海拔参考点预报：${S.valley ? '已获取（可能与山顶使用同一粗分辨率格点，非现场观测）' : '接口不可用；谷雾条件暂无法排除'} · ${s.valleySample.lat.toFixed(3)}°, ${s.valleySample.lon.toFixed(3)}°</div>` : ''}`;
 }
 
 // ---------- 7 天卡片 ----------
@@ -163,11 +182,12 @@ function renderDays() {
     const mx = d.sea.max ?? 0;
     return `<button class="day${d.past ? ' past' : ''}" data-k="${k}" aria-pressed="${k === S.day}">
       <div class="d">${rd ?? L.w}<small>${L.md}</small></div>
-      <div class="sea">
-        <div class="lbl"><span>云海 · 日出 ${hm(d.rise.time)}</span><b>${r0(d.sea.mean, '%')}</b></div>
-        <div class="meter" title="模式范围 ${r0(mn)}–${r0(mx)}%"><span class="rng" style="left:${mn}%;width:${mx - mn}%"></span><span class="val" style="width:${d.sea.mean ?? 0}%"></span></div>
+      <div class="sea" title="${esc(dailyDataNote(d))}">
+        <div class="lbl"><span>云海 · 日出 ${hm(d.rise.time)}</span><b>${scoreText(d.sea.mean)}${d.sea.mean == null ? '' : '/100'}</b></div>
+        <div class="meter" title="条件指数模式范围 ${r0(mn)}–${r0(mx)} /100"><span class="rng" style="left:${mn}%;width:${mx - mn}%"></span><span class="val" style="width:${d.sea.mean ?? 0}%"></span></div>
+        <small>日出低海拔RH ${r0(d.valleyRH.mean, '%')} · ${d.valleyRH.n ? `成雾线索 ${d.valleyFogVotes}/${d.valleyRH.n}` : '谷地资料不可用'} · 评分有效 ${d.sea.n}/${Object.keys(d.models).length}</small>
       </div>
-      <div class="m">日出<b class="sun">${r0(d.vis.mean, '%')}</b></div>
+      <div class="m">日出<b class="sun">${scoreText(d.vis.mean)}${d.vis.mean == null ? '' : '/100'}</b></div>
       <div class="m">朝霞<b>${r0(d.glow.mean)}</b></div>
     </button>`;
   }).join('');
@@ -201,7 +221,7 @@ function rayFor(d) {
   const xs = [...new Set(per.flat().map((p) => p.x))].sort((a, b) => a - b);
   return xs.map((x) => {
     const ts = per.map((arr) => arr.find((p) => p.x === x)?.t).filter((t) => t != null);
-    return { x, t: ts.reduce((a, b) => a + b, 0) / ts.length };
+    return { x, t: ts.length ? ts.reduce((a, b) => a + b, 0) / ts.length : null };
   });
 }
 
@@ -216,16 +236,16 @@ function drawHorizonFor(d) {
 // ---------- 详情 ----------
 function level(p) {
   if (p == null) return { cls: 'lo', txt: '无数据' };
-  if (p >= 60) return { cls: 'hi', txt: '很可能' };
-  if (p >= 35) return { cls: 'mid', txt: '有机会' };
-  if (p >= 15) return { cls: 'lo', txt: '可能性低' };
-  return { cls: 'lo', txt: '基本无' };
+  if (p >= 60) return { cls: 'hi', txt: '较有利' };
+  if (p >= 35) return { cls: 'mid', txt: '一般' };
+  if (p >= 15) return { cls: 'lo', txt: '偏不利' };
+  return { cls: 'lo', txt: '不利' };
 }
 function confidence(st) {
-  if (st.n < 2 || st.sd == null) return '单模式，置信度未知';
-  if (st.sd < 10) return '模式一致 · 置信度高';
-  if (st.sd < 20) return '模式略有分歧 · 置信度中';
-  return '模式分歧大 · 置信度低';
+  if (st.n < 2 || st.sd == null) return '单模式 · 未验证';
+  if (st.sd < 10) return '模式判断较一致 · 未校准';
+  if (st.sd < 20) return '模式存在一定分歧 · 未校准';
+  return '模式分歧明显 · 未校准';
 }
 
 function reasons(d) {
@@ -234,8 +254,12 @@ function reasons(d) {
   const zt = d.ztop.mean;
   if (d.type === 'A') out.push(`<b>层积云型</b>：多数模式在低层诊断出饱和层（RH≥92% 或云量≥70%），云顶约 <b>${r0(zt)} m</b>。`);
   else if (d.type === 'B') out.push(`<b>辐射雾 / 谷雾型</b>：夜间晴空弱风、谷底接近饱和，雾顶约 <b>${r0(zt)} m</b>，通常日出后 1–2 小时消散。`);
-  else out.push('多数模式在观测点以下<b>未诊断出饱和云层</b>，低层偏干或混合较强。');
-  const hasSea = d.type !== 'none' && (d.sea.mean ?? 0) >= 12;
+  else if (!d.sea.n) out.push('有效评分不足，<b>不能判断是否存在可俯瞰云海</b>；请查看低云量及各模式诊断原因。');
+  else if ((d.lowCloud?.mean ?? 0) > 5) out.push(`数值模式日出时刻仍预报低云量约 <b>${r0(d.lowCloud.mean, '%')}</b>，但稀疏气压层没有解析出可靠云顶；<b>不能据此判定没有云海</b>。`);
+  else out.push('部分模式的气压层未诊断出明显低云且地面低云量较低；这不排除未解析的局地谷雾。');
+  if (d.valleyFogVotes > 0) out.push(`周边谷地气象模式中有 <b>${d.valleyFogVotes} 个</b>满足高湿/弱风等成雾线索（谷地 RH ${r0(d.valleyRH.mean, '%')}）。<b>这不等于已确认云顶低于金顶</b>，不能直接解释为发生概率。`);
+  else if (d.valleyRH.n === 0) out.push('没有独立谷地气象资料，无法排除仅在谷中形成的浅雾；本日云海指数可能偏保守。');
+  const hasSea = d.type !== 'none' && d.ztop.mean != null;
   const fog = agg(d.riseIdx);
   if (fog.inCloud >= 0.5) out.unshift(`<b>${fog.nFog}/${fog.nModels}</b> 个模式显示日出时观测点<b>身处云雾中</b>（观测高度 RH ${r0(fog.rh.mean, '%')}${fog.fogTop.mean != null ? `，云顶约 ${r0(fog.fogTop.mean)} m` : ''}），云海在头顶而不在脚下。`);
   if (zt != null && hasSea) {
@@ -259,8 +283,8 @@ function reasons(d) {
   }
   const vis = d.vis.mean;
   if (vis != null) {
-    if (S.horizonOk === false) out.push('远方云量数据获取失败，日出可见度仅基于本地云量估算。');
-    else if (vis >= 60) out.push(`日出方向 300 km 光路上云层稀薄，<b>日出大概率可见</b>。`);
+    if (S.horizonOk === false) out.push('远方云量数据获取失败，日出遮云条件暂不可判定。');
+    else if (vis >= 60) out.push(`日出方向 300 km 光路上云层稀薄，<b>日出观测条件较有利（未经校准）</b>。`);
     else if (vis >= 30) out.push('日出方向光路上有部分云层，太阳可能从云缝中露出。');
     else out.push('日出方向光路上云层较厚或身处云中，<b>日出可能被遮挡</b>。');
   }
@@ -273,6 +297,9 @@ function hikeAlerts(d) {
   const s = S.site;
   const h = d.hike;
   const a = [];
+  if (h.T.n === 0 || h.ws.n === 0 || h.gust.n === 0 || h.precip.n === 0) {
+    a.push('气温、风、阵风或降水资料不完整，不能据此判定登山气象风险低。');
+  }
   if (h.feels.min != null && h.feels.min <= -10) a.push(`体感温度低至 ${r0(h.feels.min)}°C，注意防寒，手指与面部易冻伤。`);
   else if (h.feels.min != null && h.feels.min <= 0) a.push(`体感温度约 ${r0(h.feels.mean)}°C，需要保暖外套、手套与帽子。`);
   if (h.gust.max != null && h.gust.max >= 17) a.push(`阵风可达 ${r0(h.gust.max)} m/s（${Math.round(h.gust.max * 3.6)} km/h），山脊行走危险。`);
@@ -286,17 +313,20 @@ function hikeAlerts(d) {
 
 // 一句话结论：把云海、日出、身处云中三者合成可执行的建议
 function headline(d) {
-  const sea = d.sea.mean ?? 0;
+  const sea = d.sea.mean;
   const vis = d.vis.mean ?? 0;
   const fog = agg(d.riseIdx).inCloud >= 0.5;
   const conf = d.sea.sd != null && d.sea.sd >= 20 ? '，但模式分歧较大，临近再看一次' : '';
+  const idx = (v) => `${r0(v)}/100`;
   if (d.past) return { cls: 'past', title: '已过去的日出', sub: '可在「观测」页记录当天实况，用于检验预测' };
-  if (fog) return { cls: 'fog', title: '山顶大概率在云雾里', sub: `云顶高于观测点，看到云海需要更高的位置或等云层下沉${conf}` };
-  if (sea >= 60 && vis >= 50) return { cls: 'best', title: '值得早起：云海日出双收', sub: `云海 ${r0(sea)}% · 日出可见 ${r0(vis)}%${conf}` };
-  if (sea >= 60) return { cls: 'good', title: '云海很可能出现', sub: `日出可见度一般（${r0(vis)}%），云海本身值得一看${conf}` };
-  if (sea >= 35) return { cls: 'good', title: '云海有机会', sub: `概率 ${r0(sea)}%，${vis >= 50 ? '日出大概率可见' : '日出可能被云遮挡'}${conf}` };
-  if (vis >= 60) return { cls: 'sun', title: '看日出不错，云海机会小', sub: `日出可见 ${r0(vis)}% · 云海 ${r0(sea)}%` };
-  return { cls: 'low', title: '不建议专程', sub: `云海 ${r0(sea)}% · 日出可见 ${r0(vis)}%，可关注其它日期` };
+  if (fog) return { cls: 'fog', title: '山顶可能在云雾里', sub: `多数模式云顶高于观测点，看到云海需要更高的位置或等云层下沉${conf}` };
+  if (sea == null) return { cls: 'low', title: '云海条件无法判断', sub: '有效评分不足，不代表没有云海；请看低云量与各模式诊断' };
+  if (d.sea.n < 3 && sea < 60) return { cls: 'low', title: '资料有限，云海难下结论', sub: `只有 ${d.sea.n}/${S.res.models.length} 个模式能给出云海指数（${r0(sea)}/100），临近再看一次` };
+  if (sea >= 60 && vis >= 50) return { cls: 'best', title: '值得早起：云海日出条件都好', sub: `云海指数 ${idx(sea)} · 日出可见指数 ${idx(vis)}${conf}` };
+  if (sea >= 60) return { cls: 'good', title: '云海条件有利', sub: `日出可见条件一般（${idx(vis)}），云海本身值得一看${conf}` };
+  if (sea >= 35) return { cls: 'good', title: '云海有机会', sub: `云海指数 ${idx(sea)}，${vis >= 50 ? '日出可见条件较好' : '日出可能被云遮挡'}${conf}` };
+  if (vis >= 60) return { cls: 'sun', title: '看日出不错，云海条件弱', sub: `日出可见指数 ${idx(vis)} · 云海指数 ${idx(sea)}` };
+  return { cls: 'low', title: '不建议专程', sub: `云海指数 ${idx(sea)} · 日出可见指数 ${idx(vis)}，可关注其它日期（指数未经概率校准）` };
 }
 
 function renderDetail(d) {
@@ -313,13 +343,18 @@ function renderDetail(d) {
     <div class="headline ${hv.cls}"><b>${hv.title}</b><span>${hv.sub}</span></div>
     <h3>${relDay(d.key) ? `${relDay(d.key)} · ` : ''}${L.md} ${L.w} · 日出 ${hm(d.rise.time)}</h3>
     <div class="verdict">
-      <span class="tag ${lv.cls}">云海${lv.txt}</span><span class="tag ${lvSun.cls === 'hi' ? 'hi' : lvSun.cls}">日出${lvSun.txt}</span><span class="tag conf">${confidence(d.sea)}</span>
+      <span class="tag ${lv.cls}">云海条件${lv.txt}</span><span class="tag ${lvSun.cls === 'hi' ? 'hi' : lvSun.cls}">日出条件${lvSun.txt}</span><span class="tag conf">${confidence(d.sea)}</span>
     </div>
     <div class="trio">
-      <div><small>云海概率</small><b>${r0(d.sea.mean)}</b><span>% · ${r0(d.sea.min)}–${r0(d.sea.max)}</span></div>
-      <div><small>日出可见</small><b class="sun">${r0(d.vis.mean)}</b><span>% · ${r0(d.vis.min)}–${r0(d.vis.max)}</span></div>
+      <div><small>云海条件指数</small><b>${scoreText(d.sea.mean)}</b><span>${d.sea.mean == null ? '无法计算' : `/100 · ${r0(d.sea.min)}–${r0(d.sea.max)}`}</span></div>
+      <div><small>日出可见条件指数</small><b class="sun">${r0(d.vis.mean)}</b><span>/100 · ${r0(d.vis.min)}–${r0(d.vis.max)}</span></div>
       <div><small>朝霞指数</small><b>${r0(d.glow.mean)}</b><span>/ 100</span></div>
     </div>
+    <p class="data-diagnostics"><b>山顶格点低云量 ${r0(d.lowCloud.mean, '%')}</b> · 山顶RH ${r0(d.nearSurfaceRH.mean, '%')} · <b>独立谷地RH ${r0(d.valleyRH.mean, '%')}</b> · 谷地低云 ${r0(d.valleyLowCloud.mean, '%')} · ${d.valleyRH.n ? `谷雾支持 ${d.valleyFogVotes}/${d.valleyRH.n} 模式` : '谷地资料不可用'}。<br>${esc(dailyDataNote(d))}${d.ztop.n ? ` · 云顶范围 ${r0(d.ztop.min)}–${r0(d.ztop.max)} m（${d.ztop.n} 个模式）` : ''}。0 是条件评分不利；— 是缺测或云顶未解析。谷雾指标和云海指数均未经实况概率校准。</p>
+    <details class="score-explain"><summary>查看评分公式与每个天气模式的计算依据</summary>
+      <p>云海条件指数 S = 100 × 成云因子 × 高度因子 × Q；Q = 封盖因子<sup>0.35</sup> × 上空通透因子<sup>0.30</sup> × 风速因子<sup>0.15</sup> × 无降水因子<sup>0.20</sup>。这些权重未经实况校准，不是概率。谷地成雾条件单独诊断，不代表已确认云顶低于观测点。</p>
+      <div class="score-mode-list">${Object.entries(d.models).map(([id, m]) => { const v = m.seaAtBest; return `<div><b>${esc(modelName(id))}</b><span>${d.bestIdx == null ? '云海评分' : '最佳时刻指数'} ${scoreText(v?.P)}${v?.P == null ? '' : '/100'}</span><small>山顶低云量 ${r0(m.lowCloud, '%')} · 山顶 RH ${r0(m.nearSurfaceRH, '%')} · 谷地 RH ${r0(m.valleyFog?.rh, '%')} · 谷地云量 ${r0(m.valleyFog?.cl, '%')} · 谷雾线索 ${m.valleyFog?.status === 'supportive' ? '支持' : m.valleyFog?.status === 'weak' ? '偏弱' : '未确认'} · 有效气压层 ${m.pressureLevelCount ?? 0} 层。${esc(diagnosticLabel(v))}</small></div>`; }).join('')}</div>
+    </details>
     <ul class="why">${reasons(d).map((x) => `<li>${x}</li>`).join('')}</ul>
     <div>
       <p class="subh">云海因子（集合平均，1 为最有利）</p>
@@ -349,7 +384,7 @@ function renderDetail(d) {
         <div><span>体感</span>${r1(d.hike.feels.mean, '°C')}</div>
         <div><span>风速 / 阵风</span>${r0(d.hike.ws.mean)} / ${r0(d.hike.gust.max)} m/s</div>
         <div><span>零度层</span>${r0(d.hike.frz.mean, ' m')}</div>
-        <div><span>最佳云海时刻</span>${hm(S.res.hours[d.bestIdx]?.t)}</div>
+        <div><span>最佳云海时刻</span>${d.bestIdx == null ? '—' : hm(S.res.hours[d.bestIdx].t)}</div>
       </div>
       <ul class="alerts" style="margin-top:8px">${alerts.map((x) => `<li class="${ok ? 'ok' : ''}">${x}</li>`).join('')}</ul>
     </div>`;
@@ -360,16 +395,15 @@ const TYPE = { A: '层积云', B: '辐射雾', none: '—' };
 function renderModelTable(d) {
   const rows = S.res.models.map((id) => {
     const m = d.models[id];
-    const a = m.seaAtRise ?? {};
-    if (a.P == null) return `<tr class="na"><td><span class="dot" style="background:${modelColor(id)}"></span>${modelName(id)}</td><td colspan="10">预报时效未覆盖这一天</td><td>—</td></tr>`;
+    const a = m.seaAtBest ?? {};
     return `<tr><td><span class="dot" style="background:${modelColor(id)}"></span>${modelName(id)}</td>
-      <td>${r0(m.sea, '%')}</td><td>${r0(a.ztop, ' m')}</td><td>${a.inCloud ? '<span class="bad">山顶云雾</span>' : TYPE[a.type] ?? '—'}</td><td>${r1(a.cap)}</td><td>${r0(a.rhObs, '%')}</td>
-      <td>${r0(m.sun.Pvis, '%')}</td><td>${r0(m.sun.glow)}</td><td>${r0(m.sun.canvas, '%')}</td><td>${r1(m.hike.T, '°')}</td><td>${r1(m.hike.ws)}</td><td>${S.res.weights?.[id]?.toFixed(2) ?? '—'}</td></tr>`;
+      <td>${r0(m.sea, '/100')}</td><td>${r0(m.lowCloud, '%')}</td><td>${r0(m.valleyFog?.rh, '%')}</td><td>${m.valleyFog?.status === 'supportive' ? '支持成雾' : m.valleyFog?.status === 'weak' ? '条件偏弱' : '待确认'}</td><td>${r0(a.ztop, ' m')}</td><td>${a.inCloud ? '<span class="bad">山顶云雾</span>' : TYPE[a.type] ?? '—'}</td><td>${r1(a.cap)}</td><td>${r0(a.rhObs, '%')}</td>
+      <td>${r0(m.sun.Pvis, '/100')}</td><td>${r0(m.sun.glow)}</td><td>${r0(m.sun.canvas, '%')}</td><td>${r1(m.hike.T, '°')}</td><td>${r1(m.hike.ws)}</td><td>${S.res.weights?.[id]?.toFixed(2) ?? '—'}</td></tr>`;
   }).join('');
   $('#model-table').innerHTML = `<table>
-    <thead><tr><th>模式</th><th>云海</th><th>云顶</th><th>类型</th><th>封盖 K/km</th><th>山顶 RH</th><th>日出可见</th><th>朝霞</th><th>中高云</th><th>气温</th><th>风 m/s</th><th>权重</th></tr></thead>
-    <tbody>${rows}<tr class="mean"><td>加权集合</td><td>${r0(d.sea.mean, '%')}</td><td>${r0(d.ztop.mean, ' m')}</td><td>${TYPE[d.type]}</td><td>${r1(d.cap.mean)}</td><td>—</td>
-      <td>${r0(d.vis.mean, '%')}</td><td>${r0(d.glow.mean)}</td><td>—</td><td>${r1(d.hike.T.mean, '°')}</td><td>${r1(d.hike.ws.mean)}</td><td>${d.sea.n} 个</td></tr></tbody></table>`;
+    <thead><tr><th>模式</th><th>云海指数</th><th>模式低云量</th><th>谷地RH</th><th>谷雾条件</th><th>云顶</th><th>类型</th><th>封盖 K/km</th><th>山顶 RH</th><th>日出可见条件指数</th><th>朝霞</th><th>中高云</th><th>气温</th><th>风 m/s</th><th>权重</th></tr></thead>
+    <tbody>${rows}<tr class="mean"><td>加权集合</td><td>${r0(d.sea.mean, '/100')}</td><td>${r0(d.lowCloud.mean, '%')}</td><td>${r0(d.valleyRH.mean, '%')}</td><td>${d.valleyRH.n ? `${d.valleyFogVotes}/${d.valleyRH.n}` : '谷地资料不可用'}</td><td>${r0(d.ztop.mean, ' m')}</td><td>${TYPE[d.type]}</td><td>${r1(d.cap.mean)}</td><td>—</td>
+      <td>${r0(d.vis.mean, '/100')}</td><td>${r0(d.glow.mean)}</td><td>—</td><td>${r1(d.hike.T.mean, '°')}</td><td>${r1(d.hike.ws.mean)}</td><td>${d.sea.n} 个</td></tr></tbody></table>`;
 }
 
 function renderModelSelect() {
@@ -396,14 +430,15 @@ function setHour(i, { fromDay = false } = {}) {
   const P = h.P.mean;
   const a = agg(i);
   const fog = a.inCloud >= 0.5;
-  // 山顶在云雾中时，把云面画在云顶处，让观测点被云淹没——与表格中的“在云雾中”一致
-  // 只抬到略高于观测点，避免数千米高的云面把整个 3D 场景盖白
+  // 山顶在云雾中：云面只抬到略高于观测点，示意观测点被云淹没，避免数千米高的云面盖白整个场景
   const zt = fog ? Math.min(a.fogTop.mean ?? S.site.zObs + 120, S.site.zObs + 120) : h.ztop.mean;
-  $('#hour-label').innerHTML = `<b>${L.md} ${h.local.slice(11, 16)}</b> · 太阳 ${h.sunEl.toFixed(0)}° · 云海 <b>${r0(P, '%')}</b>${fog ? ' · <span class="bad">山顶在云雾中</span>' : zt != null ? ` · 云顶 ${r0(zt, ' m')}` : ''}`;
-  const show = zt != null && (fog || (P != null && P >= 8));
+  $('#hour-label').innerHTML = `<b>${L.md} ${h.local.slice(11, 16)}</b> · 太阳 ${h.sunEl.toFixed(0)}° · 云海指数 <b>${r0(P, '/100')}</b>${fog ? ' · <span class="bad">山顶在云雾中</span>' : zt != null ? ` · 诊断云顶 ${r0(zt, ' m')}` : ' · 云顶无法判断'}`;
+  // Cloud existence is independent of the viewpoint's suitability score.
+  const show = zt != null;
   const tint = h.sunEl < -6 ? 'night' : h.sunEl < 10 ? 'dawn' : 'day';
-  const cover = fog ? 0.95 : Math.min(1, 0.25 + P / 90 + (a.cl.mean ?? 0) / 400);
-  M.setCloudTop(show ? zt : null, tint, { P: fog ? 70 : P, cover, center: S.site, sunAz: S.res.days[S.day]?.rise.azimuth });
+  renderLiveDiagnostic(h, a);
+  const cover = fog ? 0.95 : a.cl.mean == null ? 0.25 : Math.min(1, 0.25 + a.cl.mean / 120);
+  M.setCloudTop(show ? zt : null, tint, { P: fog ? 70 : P ?? 0, cover, center: S.site, sunAz: S.res.days[S.day]?.rise.azimuth });
   renderLegend(h, show, fog ? a : null);
   drawProfile(h, S.site, S.model);
   drawTimeline(S.res, S.fc.offset, { selected: i, nowMs: Date.now(), onSelect: onTimelinePick });
@@ -420,6 +455,38 @@ function setHour(i, { fromDay = false } = {}) {
 }
 
 function onTimelinePick(i) { stopPlay(); setHour(i); }
+
+// Map-first current-hour diagnosis: weather inputs are not observations of a continuous cloud field.
+function renderLiveDiagnostic(h, a) {
+  const el = $('#live-diagnostic');
+  if (!el) return;
+  const nTotal = S.res.models.length;
+  const nScore = h.P.n;
+  const nTop = h.ztop.n;
+  const top = h.ztop.mean;
+  const delta = top == null ? null : S.site.zObs - top;
+  const sky = top == null ? (h.P.mean === 0 ? '当前条件不利，未诊断出稳定低云顶' : '云顶数据不足或无法判定')
+    : delta < 0 ? '观测点可能处于云中'
+      : delta < 150 ? '云顶贴近观测点'
+        : '可俯瞰诊断云层';
+  const diagnoses = Object.values(h.models).map((m) => m.diagnosis);
+  const missing = diagnoses.filter((v) => v === 'missing-input' || v === 'insufficient-profile').length;
+  const unresolved = diagnoses.filter((v) => v === 'unresolved-cloud-top').length;
+  const valleyStatus = Object.values(h.models).map((m) => m.valleyFog);
+  const valleyRH = valleyStatus.filter((m) => m?.rh != null).map((m) => m.rh);
+  const valleyMeanRH = valleyRH.length ? valleyRH.reduce((a, b) => a + b, 0) / valleyRH.length : null;
+  const valleyVotes = valleyStatus.filter((m) => m?.status === 'supportive').length;
+  const quality = nScore === 0 ? (unresolved ? '浅层低云或云顶无法判定' : '关键气象资料不足')
+    : nScore < nTotal ? `部分模式无法评分（云顶未解 ${unresolved} · 缺测 ${missing}）`
+      : '有效模式已完成评分';
+  const cloudText = nTop === 0 ? (h.P.mean === 0 ? '未检出' : '无法判断') : `${r0(top)} m <small>(${nTop}/${nTotal} 模式)</small>`;
+  el.innerHTML = `<div class="ld-head"><b>逐小时诊断</b><span>${h.local.slice(5, 16).replace('T', ' ')}</span></div>
+    <div class="ld-main"><div><small>云海条件指数（非概率）</small><strong>${scoreText(h.P.mean)}<em>${h.P.mean == null ? '未计算' : '/100'}</em></strong></div>
+    <div><small>云顶估计</small><strong class="ld-top">${cloudText}</strong></div></div>
+    <div class="ld-status">${sky} · 山顶网格低云 ${r0(a.cl.mean, '%')} · 谷地RH ${r0(valleyMeanRH, '%')} · 谷雾线索 ${valleyRH.length ? `${valleyVotes}/${valleyRH.length}` : '资料不可用'}</div>
+    <div class="ld-meta"><span>${quality}</span><span>有效评分 ${nScore}/${nTotal}</span></div>
+    <p>${h.P.mean === 0 ? '0 是计算条件指数，不代表出现云海的真实概率为 0%。' : h.P.mean == null ? '缺少可计算的云顶或输入数据；不以零代替。' : '3D 云面为示意，不是实际云区覆盖范围。'} 请结合现场观测与官方气象预警。</p>`;
+}
 
 // ---------- 云海详细预报 ----------
 function renderCsDay(d) {
@@ -440,8 +507,8 @@ function renderCsNow() {
   const i = S.hour;
   const a = agg(i);
   const s = S.site;
-  const p = a.P.mean ?? 0;
-  const has = p >= 8 && a.ztop.mean != null;
+  const p = a.P.mean;
+  const has = a.ztop.mean != null;
   const rel = has ? s.zObs - a.ztop.mean : null;
   const cov = has ? CS.coverage(S.grid, a.ztop.mean) : null;
   const L = dayLabel(a.local.slice(0, 10));
@@ -449,9 +516,9 @@ function renderCsNow() {
   const thick = has && a.zbase.mean != null ? a.ztop.mean - a.zbase.mean : null;
   $('#cs-now').innerHTML = `<h5>${L.md} ${a.local.slice(11, 16)} · 太阳高度 ${r0(a.sunEl, '°')}</h5>
     <div class="big">
-      <span><b>${r0(p)}</b><small>% 云海概率 · ${lv.txt}</small></span>
+      <span><b>${r0(p)}</b><small>/100 云海条件指数 · ${lv.txt}</small></span>
       <span><b>${has ? r0(a.ztop.mean) : '—'}</b><small>m 云顶${has ? ` · ${r0(a.ztop.min)}–${r0(a.ztop.max)}` : ''}</small></span>
-      <span><b>${cov == null ? '—' : r0(cov * 100)}</b><small>% 周边 10 km 被云覆盖${S.grid ? '' : '（计算中）'}</small></span>
+      <span><b>${cov == null ? '—' : r0(cov * 100)}</b><small>% 地形低于云顶（不代表实际云覆盖）${S.grid ? '' : '（计算中）'}</small></span>
     </div>
     <div class="grid2">
       <div><span>类型</span>${has ? CS.TYPE_TXT[a.type] : '—'}</div>
@@ -461,10 +528,10 @@ function renderCsNow() {
       <div><span>山顶相对湿度</span>${r0(a.rh.mean, '%')}</div>
       <div><span>逆温强度</span>${r1(a.cap.mean, ' K/km')}</div>
       <div><span>山顶风速</span>${r1(a.ws.mean, ' m/s')}</div>
-      <div><span>主要限制</span>${p >= 60 && a.inCloud < 0.5 ? '<span class="ok">条件理想</span>' : a.limit ? a.limit.txt : '—'}</div>
+      <div><span>主要限制</span>${p != null && p >= 60 && a.inCloud < 0.5 ? '<span class="ok">条件较有利</span>' : a.limit ? a.limit.txt : '—'}</div>
     </div>
     <p class="subh" style="margin-top:10px">各模式</p>
-    <div class="cs-models">${Object.entries(a.perModel).map(([id, v]) => `<span><i class="dot" style="background:${modelColor(id)}"></i>${modelName(id)} <b>${r0(v, '%')}</b></span>`).join('')}</div>`;
+    <div class="cs-models">${Object.entries(a.perModel).map(([id, v]) => `<span><i class="dot" style="background:${modelColor(id)}"></i>${modelName(id)} <b>${r0(v, '/100')}</b></span>`).join('')}</div>`;
 }
 
 function renderCsSpots() {
@@ -488,8 +555,8 @@ function renderLegend(h, show, fog) {
   $('#legend').innerHTML = fog
     ? `<b>山顶在云雾中</b><br><span class="sw" style="background:#f4f6fb"></span>${fog.nFog}/${fog.nModels} 个模式云顶高于观测点${fog.fogTop.mean != null ? `（约 ${r0(fog.fogTop.mean)} m）` : ''}<br>云面示意在观测点上方，周边山体多被云雾遮住`
     : show
-    ? `<b>预测云海面（3D）</b><br><span class="sw" style="background:#f4f6fb"></span>云顶 ${r0(zt.mean)} m，观测点周边 24 km；高于云顶的山峰露出<br>模式范围 ${r0(zt.min)}–${r0(zt.max)} m（${zt.n} 个模式）<br><span class="sw" style="background:#ffb347;border-radius:50%"></span>日出光路采样点（% 为光线透过率）`
-    : `<b>此刻无显著云海</b><br>集合概率 &lt; 8% 或未诊断出云顶<br><span class="sw" style="background:#ffb347;border-radius:50%"></span>日出光路采样点（% 为光线透过率）`;
+    ? `<b>云顶高度示意（非实测云海）</b><br><span class="sw" style="background:#f4f6fb"></span>有效模式云顶 ${r0(zt.mean)} m；仅为统一高度的可视化示意，云的水平范围无法由本站廓线确定<br>模式范围 ${r0(zt.min)}–${r0(zt.max)} m（${zt.n} 个模式）<br><span class="sw" style="background:#ffb347;border-radius:50%"></span>日出光路采样点（透光率为启发式估计，非实测）`
+    : `<b>此刻云层高度资料不足</b><br>不能据此认定天空无云<br><span class="sw" style="background:#ffb347;border-radius:50%"></span>日出光路采样点（% 为光线透过率）`;
 }
 
 function stopPlay() {
@@ -542,18 +609,28 @@ function bindSearch() {
     if (ll) { render([{ name: `${ll[1]}, ${ll[2]}`, lat: +ll[1], lon: +ll[2], kind: '坐标', group: 'misc', src: '坐标' }]); return; }
     const local = await Q.searchLocal(v);
     if (ac.signal.aborted) return;
-    const lists = [local, [], [], []];
+    const lists = [local, [], [], [], []];
     const c = M.getMap()?.getCenter();
     const center = c ? { lat: c.lat, lon: c.lng } : S.site;
     const ranked = () => Q.rank(Q.mergeResults(lists), v, center).slice(0, 20);
     render(ranked(), true);
+    let failures = 0;
     const jobs = [
       Q.searchOverpass(v, center, ac.signal).then((r) => { lists[1] = r; }),
       Q.searchNominatim(v, ac.signal).then((r) => { lists[2] = r; }),
       Q.searchPlaces(v).then((r) => { lists[3] = r; }),
-    ].map((p) => p.catch(() => {}).then(() => { if (!ac.signal.aborted) render(ranked(), true); }));
+      Q.searchPhoton(v, ac.signal).then((r) => { lists[4] = r; }),
+    ].map((p) => p.catch((err) => {
+      failures++;
+      console.warn('搜索服务暂不可用', err);
+    }).then(() => { if (!ac.signal.aborted) render(ranked(), true); }));
     await Promise.all(jobs);
-    if (!ac.signal.aborted) render(ranked(), false);
+    if (!ac.signal.aborted) {
+      render(ranked(), false);
+      if (!ranked().length && failures) {
+        box.innerHTML = '<li class="empty">在线地点服务暂不可用或没有匹配结果。可换短关键词、选择预置地点，或输入经纬度定位。</li>';
+      }
+    }
   };
   q.addEventListener('input', () => {
     clearTimeout(qTimer);
@@ -665,7 +742,7 @@ function renderObs() {
   $('#obs-list').innerHTML = list.length ? `<table>
     <thead><tr><th>日期</th><th>地点</th><th>云海</th><th>日出</th><th>朝霞</th><th>云顶</th><th>当时预测 云海 / 日出</th><th>备注</th><th></th></tr></thead>
     <tbody>${list.map((o) => `<tr><td>${esc(o.date)}</td><td>${esc(o.name)}</td><td>${SEA_TXT[o.sea]}</td><td>${SUN_TXT[o.sun]}</td><td>${r0(o.glow)}</td><td>${r0(o.ztop, ' m')}</td>
-      <td>${o.forecast ? `${r0(o.forecast.sea, '%')} / ${r0(o.forecast.vis, '%')} <small style="color:var(--text-3)">提前 ${r0(o.forecast.lead)} h</small>` : '<small style="color:var(--text-3)">无快照</small>'}</td>
+      <td>${o.forecast ? `${r0(o.forecast.sea, '/100')} / ${r0(o.forecast.vis, '/100')} <small style="color:var(--text-3)">提前 ${r0(o.forecast.lead)} h</small>` : '<small style="color:var(--text-3)">无快照</small>'}</td>
       <td style="white-space:normal;text-align:left;max-width:240px">${esc(o.note)}</td><td><button class="btn sm" data-del="${esc(o.id)}">删除</button></td></tr>`).join('')}</tbody></table>`
     : '<p class="empty">还没有观测记录。登顶后记下实际看到的云海与日出，就能检验这里的预测准不准。</p>';
   $('#obs-list').querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', () => {
@@ -676,14 +753,14 @@ function renderObs() {
     if (!v) return `<div><h4>${title}</h4><p class="empty">需要至少 1 条带预测快照的观测。先在“预测”页查看某地，再于当天记录观测。</p></div>`;
     const p = (x) => (x == null ? '—' : x.toFixed(2));
     return `<div><h4>${title} <small>n = ${v.n}</small></h4><div class="grid2">
-      <div><span>Brier 评分</span>${p(v.bs)}</div><div><span>技巧评分 BSS</span>${p(v.bss)}</div>
+      <div><span>Brier 评分</span>${v.uncalibrated ? '待概率校准' : p(v.bs)}</div><div><span>技巧评分 BSS</span>${v.uncalibrated ? '待概率校准' : p(v.bss)}</div>
       <div><span>命中率 POD</span>${p(v.pod)}</div><div><span>空报率 FAR</span>${p(v.far)}</div>
       <div><span>CSI</span>${p(v.csi)}</div><div><span>实况发生频率</span>${p(v.base)}</div></div>
-      <p class="hint">Brier 越小越好（0 为完美）；BSS &gt; 0 表示优于“总按历史频率猜”。以 50% 为阈值计算 POD/FAR。</p></div>`;
+      <p class="hint">当前为未经校准的条件指数，不能计算概率型 Brier/BSS。POD/FAR/CSI 仅按指数 50/100 的阈值粗略检验；低样本量结果不可泛化。</p></div>`;
   };
   $('#verify').innerHTML = `<div class="stats">
-    ${card('云海概率', O.verify(list, 'sea', (o) => (o.sea >= 1 ? 1 : 0)))}
-    ${card('日出可见度', O.verify(list, 'vis', (o) => (o.sun >= 1 ? 1 : 0)))}</div>`;
+    ${card('云海条件指数', O.verify(list, 'sea', (o) => (o.sea >= 1 ? 1 : 0)))}
+    ${card('日出可见条件指数', O.verify(list, 'vis', (o) => (o.sun >= 1 ? 1 : 0)))}</div>`;
 }
 
 function bindObs() {
@@ -740,7 +817,7 @@ async function share() {
   const s = S.site;
   const d = S.res?.days[S.day];
   const title = `云海·日出预报｜${s?.name ?? ''}`;
-  const text = d ? `${s.name} ${d.key} 日出 ${hm(d.rise.time)}：云海 ${r0(d.sea.mean, '%')}、日出可见 ${r0(d.vis.mean, '%')}、朝霞 ${r0(d.glow.mean, '%')}` : title;
+  const text = d ? `${s.name} ${d.key} 日出 ${hm(d.rise.time)}：云海条件指数 ${r0(d.sea.mean, '/100')}、日出可见条件指数 ${r0(d.vis.mean, '/100')}、朝霞指数 ${r0(d.glow.mean, '/100')}（未经概率校准）` : title;
   const url = /^https?:/.test(location.protocol) ? location.href : null;
   try {
     if (navigator.share) { await navigator.share(url ? { title, text, url } : { title, text }); return; }
